@@ -1,0 +1,38 @@
+package beichenmc:plugin@0.14.0;
+
+/// The host's per-player permission snapshot. A permission backend (the
+/// LuckPerms guest) resolves a player's nodes and publishes the result here;
+/// `player.has-permission`, the command tree and the gates read it. The host
+/// holds no resolver of its own: without a writer every player has no
+/// snapshot and the operator level alone decides.
+interface perms {
+    use types.{player-id};
+
+    /// One resolved node: `permission` is the node as the resolver keys it
+    /// (the host lowercases it), `value` its verdict.
+    record perm-node {
+        permission: string,
+        value: bool,
+    }
+
+    /// A player's resolved permissions in one server context.
+    record perm-snapshot {
+        /// Every node that applies, after inheritance, expiry and context
+        /// filtering. Wildcards (`a.*`, `*`) are ordinary nodes.
+        nodes: list<perm-node>,
+        /// The primary group the resolver chose (`player.primary-group`).
+        primary-group: string,
+        /// The winning `prefix.<n>.<text>` text, if any.
+        prefix: option<string>,
+        /// The winning `suffix.<n>.<text>` text, if any.
+        suffix: option<string>,
+        /// The highest `weight.<n>` across the applying groups.
+        weight: s32,
+    }
+
+    /// Replace `player`'s snapshot; `none` clears it. Only a plugin whose
+    /// manifest sets `[server] allow-permission-snapshots = true` may call this. Returns
+    /// false when refused: no capability, the player is not online, or the
+    /// snapshot exceeds its bounds (see the host's `MAX_PERM_NODES`).
+    set-player-perms: func(player: player-id, snapshot: option<perm-snapshot>) -> bool;
+}

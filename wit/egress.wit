@@ -1,0 +1,92 @@
+package beichenmc:plugin@0.14.0;
+
+/// Rate-limited egress. The host queues work and executes it off the tick
+/// thread; these calls return immediately.
+interface egress {
+    use types.{player-id};
+
+    /// POST `body` to `url` (Discord-webhook pattern). Fire-and-forget;
+    /// the host rate-limits.
+    http-post: func(url: string, body: string, content-type: string);
+
+    /// Send a plugin-message channel payload to the proxy via `player`'s
+    /// connection (e.g. channel "bungeecord:main").
+    send-plugin-message: func(player: player-id, channel: string, data: list<u8>);
+
+    /// One header of an `http-request`/`http-outcome`, wire order kept.
+    record http-header {
+        name: string,
+        value: string,
+    }
+
+    /// One outbound HTTP call of an `http-deliver` batch.
+    record http-request {
+        /// e.g. "GET" / "POST" — forwarded to the transport verbatim.
+        method: string,
+        /// Absolute `http`/`https` URL; any other scheme is a refusal.
+        url: string,
+        headers: list<http-header>,
+        body: option<string>,
+        /// Whole-exchange timeout (connect included), seconds.
+        timeout-secs: u32,
+    }
+
+    /// The retry policy `http-deliver` applies to every request of the batch.
+    record http-retry {
+        /// Attempts per request, `1..=max-attempts`.
+        max-attempts: u32,
+        /// Whether a 429 retry waits `Retry-After` inside the bounds below.
+        on-rate-limit: bool,
+        /// Whether a transport error or a status ≥ 500 retries at all.
+        on-server-error: bool,
+        /// Sleep before a transport-error / ≥500 retry, milliseconds.
+        backoff-ms: u32,
+        /// Cap on one 429 wait, milliseconds.
+        max-retry-wait-ms: u32,
+        /// Total 429 wait one request tolerates before it stops
+        /// rate-limited, milliseconds.
+        max-total-wait-ms: u32,
+    }
+
+    /// The outcome of one `http-deliver`, reported once.
+    record http-outcome {
+        /// The tag `http-deliver` returned.
+        tag: u64,
+        /// Index of the request the delivery stopped at; the request count
+        /// on success.
+        completed: u32,
+        /// Attempts the last request consumed.
+        attempts: u32,
+        /// HTTP status of the last reply; 0 on transport error.
+        status: u16,
+        /// The delivery stopped on a 429 it could not retry.
+        rate-limited: bool,
+        /// Empty on a reply; the transport's error text otherwise.
+        transport-error: string,
+        /// The last reply's headers.
+        headers: list<http-header>,
+        /// The last reply's body, capped at 64 KiB.
+        body: string,
+    }
+
+    /// Queue `requests` for delivery on this plugin's egress worker (one
+    /// `plugin-http-<plugin>` thread, started on the first call) and return
+    /// the tag its outcome will carry. Requests run in order, `retry`
+    /// applies to each: attempts `1..=max-attempts`; 2xx → next request;
+    /// transport error or status ≥ 500 with `on-server-error` and attempts
+    /// left → sleep `backoff-ms` and retry; 429 with `on-rate-limit` → wait
+    /// `min(Retry-After or 1 s, max-retry-wait-ms)` and retry only while
+    /// attempts are left and the per-request waited total stays ≤
+    /// `max-total-wait-ms`, else stop with `rate-limited`; anything else
+    /// stops. Exactly one `http-outcome` reports back through
+    /// `take-http-outcomes`.
+    ///
+    /// `Err` is a refusal now, before anything is queued: `"no requests"`,
+    /// `"url must be http or https"` (one request's URL), or `"delivery
+    /// queue is full"`. `Ok` means queued, not delivered.
+    http-deliver: func(requests: list<http-request>, retry: http-retry) -> result<u64, string>;
+
+    /// The outcomes of this plugin's deliveries that finished since the
+    /// last call, each exactly once.
+    take-http-outcomes: func() -> list<http-outcome>;
+}

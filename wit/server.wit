@@ -1,0 +1,137 @@
+package beichenmc:plugin@0.14.0;
+
+/// Server-scope messaging and queries: broadcast chat, sounds at
+/// positions, fireworks, TPS/max-players and the 0.2 player-info lookup.
+interface server {
+    use types.{chat-target, firework-spec, particle-data, player-id, player-info, sound-source, text, vec3, world-id};
+
+    /// Send a JSON text component to every online player (`target = all` —
+    /// 0.2 `broadcast`), to one player (`target = player` — 0.2
+    /// `send-message`) or to the server console (`target = console`; inside
+    /// `on-command` dispatch those lines are captured as the command's
+    /// output string).
+    send-chat: func(target: chat-target, message: text);
+
+    /// `playSound` for one player (feedback sounds) or an ambient
+    /// broadcast. `sound` is a sound event id, e.g.
+    /// "minecraft:entity.experience_orb.pickup".
+    play-sound: func(target: chat-target, sound: string, volume: f32, pitch: f32);
+
+    /// `playSound` at a world position (kill sounds, pedestal sounds).
+    play-sound-at: func(pos: vec3, sound: string, volume: f32, pitch: f32);
+
+    /// `World.playSound(Location, sound, …)` — `ServerLevel.playSound` →
+    /// `PlayerList.broadcast`: one `ClientboundSoundPacket` to every player in
+    /// `%world` within the sound's range of `pos` (`SoundEvent.getRange`: 16
+    /// blocks, `16 * volume` above volume 1). Unlike `play-sound-at` it is
+    /// scoped to one world; an unloaded world reaches nobody, as in vanilla.
+    play-sound-in: func(%world: world-id, sound: string, pos: vec3, volume: f32,
+        pitch: f32);
+
+    /// `World.playSound(Location, sound, SoundCategory, volume, pitch)` — the
+    /// same broadcast as `play-sound-in`, with the mixer category the client
+    /// plays the sound under (`ServerLevel.playSound(…, SoundSource)`). The
+    /// category is the caller's choice: the UHC final-kill effects play under
+    /// `players`.
+    play-sound-in-categorized: func(%world: world-id, sound: string,
+        category: sound-source, pos: vec3, volume: f32, pitch: f32);
+
+    /// `ParticleBuilder.receivers(distance).spawn()` (Paper): the `spawn-particle` burst
+    /// with the recipient radius named. One `ClientboundLevelParticlesPacket` goes to each
+    /// player in `%world` within `radius` blocks, instead of the 32 of `spawn-particle` or
+    /// the 512 of `override-limiter`; the packet's `overrideLimiter` flag is still
+    /// `override-limiter`. The trail spec uses 48.
+    spawn-particle-radius: func(%world: world-id, pos: vec3, particle: string,
+        count: s32, offset: vec3, speed: f32, override-limiter: bool, radius: f64);
+
+    /// Launch a rocket at the given position in a loaded world (unknown world: no-op).
+    spawn-firework: func(%world: world-id, pos: vec3, spec: firework-spec);
+
+    /// `ServerLevel.sendParticles(ParticleOptions, x, y, z, count, dx, dy, dz,
+    /// speed)` — one `ClientboundLevelParticlesPacket` per viewer in the
+    /// caller's level within 32 blocks (`:1376`) — the radius a `forced`
+    /// send raises to 512.
+    ///
+    /// `particle` is the registry key with its options in SNBT, exactly as
+    /// `/particle` takes it (`"minecraft:flame"`,
+    /// `"minecraft:dust{color:[1.0,0.0,0.0],scale:1.0}"`). `override-limiter`
+    /// is the packet's `overrideLimiter` (the `force` flag).
+    spawn-particle: func(%world: world-id, pos: vec3, particle: string,
+        count: s32, offset: vec3, speed: f32, override-limiter: bool);
+
+    /// `ParticleBuilder.receivers(player).spawn()` — the same burst as
+    /// `spawn-particle` for ONE player (`WalkTrailTask.java:49-53`): one
+    /// `ClientboundLevelParticlesPacket` to that player's connection, with no
+    /// 32-block radius since the receiver is named. Arguments mirror
+    /// `spawn-particle` plus the receiving player; `override-limiter` is the
+    /// packet's `overrideLimiter` (Paper `force`). An unloaded world sends
+    /// nothing.
+    spawn-particle-to: func(player: player-id, %world: world-id, pos: vec3,
+        particle: string, count: s32, offset: vec3, speed: f32,
+        override-limiter: bool);
+
+    /// `spawn-particle` with a typed payload (`ParticleOptions` with its
+    /// `ParticleData`, e.g. the red `minecraft:dust` burst of a sword). Same
+    /// burst as `spawn-particle`: one packet to each viewer in `%world` within
+    /// 32 blocks, or 512 when `override-limiter`. `particle` is the
+    /// `minecraft:particle_type` registry name; the host refuses (sends
+    /// nothing) an unknown name or a `data` kind that is not that particle's
+    /// codec.
+    spawn-particle-typed: func(%world: world-id, pos: vec3, particle: string,
+        data: particle-data, count: s32, offset: vec3, speed: f32,
+        override-limiter: bool);
+
+    /// `spawn-particle-typed` for ONE player's connection
+    /// (`ParticleBuilder.receivers(player)`, as `spawn-particle-to`).
+    spawn-particle-typed-to: func(player: player-id, %world: world-id,
+        pos: vec3, particle: string, data: particle-data, count: s32,
+        offset: vec3, speed: f32, override-limiter: bool);
+
+    /// `Bukkit.getMaxPlayers()`.
+    get-max-players: func() -> s32;
+
+    /// `Bukkit.getTPS()[0]` — the 1-minute server TPS.
+    tps: func() -> f64;
+
+    /// Snapshot of every online player (0.2 `server.online-players`).
+    online-players: func() -> list<player-info>;
+
+    /// Lookup by name or uuid string (0.2 `server.get-player-info`).
+    get-player-info: func(player: string) -> option<player-info>;
+
+    /// Hint the server's permission cache so repeated checks for
+    /// `player`/`node` short-circuit to `value` (0.2
+    /// `server.set-permission-cache`).
+    set-permission-cache: func(player: player-id, node: string, value: bool);
+
+    /// Execute a command line (no leading `/`) as the server console
+    /// (0.2 `server.run-command-as-console`).
+    run-command-as-console: func(command: string);
+
+    /// The chat plugin's team prefix (its `team_prefix`, the `@` route), published
+    /// with `set-chat-team-prefix`. The compiled `UhcMode::faq_global_chat` reads it
+    /// at `mode_impl.rs:3786-3790`. None while the chat plugin is off or has not
+    /// published one: without it the prefix is plain global text, so a guest must
+    /// not treat it as a route. Read-only.
+    chat-team-prefix: func() -> option<string>;
+
+    /// Publish the chat plugin's team prefix (`none` while its `enabled` is off).
+    /// The host keeps it for `chat-team-prefix`; the chat plugin is the writer.
+    set-chat-team-prefix: func(prefix: option<string>);
+
+    /// `true` when `player` is in AutoTeamChat's `/chat team` channel, as the chat
+    /// plugin mirrored it with `player.set-chat-team-channel`. The compiled FAQ gate
+    /// asks for it at `mode_impl.rs:3778` (together with "the sender is on a
+    /// scoreboard team", which keeps its meaning). False for an unknown player. Read-only.
+    chat-auto-team-chat: func(player: player-id) -> bool;
+
+    /// Read one process environment variable. Only the names the plugin's
+    /// manifest lists under `[env] allow = ["NAME", …]` answer a value;
+    /// every other name is `none` (and the host warns once per plugin and
+    /// name). Read at call time.
+    env-var: func(name: string) -> option<string>;
+
+    /// The offline-mode UUID of a player name (`beichen_net::offline_uuid`, the identity an
+    /// unknown name is stored under), hyphenated.
+    offline-uuid: func(name: string) -> string;
+}

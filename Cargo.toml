@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "perms"
+description = "Independent Rust/WASM permissions resolver plugin for BeichenMC. Reads luckperms_* SQL tables through the db interface and publishes per-player snapshots."
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.62"
+parking_lot = "0.12"
+serde_yaml = "0.9"
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,376 @@
+package beichenmc:plugin@0.14.0;
+
+/// Player-scoped host calls: vitals, effects, XP, movement, permission
+/// checks and player queries.
+interface player {
+    use types.{attribute-modifier, block-pos, block-state, client-options, connect-host, effect-spec, entity-id, flight, game-mode, item-stack, location, player-id, player-snapshot, text, title-spec, vec3, world-id};
+
+    /// Online players in join order (`Bukkit.getOnlinePlayers`).
+    online-players: func() -> list<player-snapshot>;
+
+    /// `Player.hasPermission(node)` — explicit LuckPerms verdicts win;
+    /// unset nodes fall back to the `plugin.yml` default; unknown nodes are
+    /// false.
+    has-permission: func(player: player-id, node: string) -> bool;
+
+    /// The player's LuckPerms primary group (`ResolvedPerms.primary_group`),
+    /// the name a per-group policy keys on. None when no permission snapshot
+    /// is loaded (the server then treats the player as in no group).
+    primary-group: func(player: player-id) -> option<string>;
+
+    /// `Player.teleport(Location)` — resets the view to the location's
+    /// yaw/pitch (0.0/0.0 for the facing-less call). `location.world` is
+    /// ignored: the teleport stays in the player's current world (the
+    /// host has no cross-world variant).
+    teleport: func(player: player-id, to: location);
+
+    /// `player.setGameMode` (`ServerPlayerGameMode.setGameModeForPlayer`).
+    set-game-mode: func(player: player-id, mode: game-mode);
+
+    /// `inventory.clear()` + `clearActivePotionEffects()` + `setFireTicks(0)`.
+    clear-player: func(player: player-id);
+
+    /// `setMaxHealth` base value (attribute `max_health`).
+    set-max-health: func(player: player-id, value: f64);
+
+    /// `scale` attribute base value (1.0 = normal).
+    set-scale: func(player: player-id, scale: f64);
+
+    /// `setHealth` clamped to max.
+    set-health: func(player: player-id, value: f64);
+
+    /// `setFoodLevel` + `setSaturation`.
+    set-food: func(player: player-id, level: s32, saturation: f32);
+
+    /// `addPotionEffect`.
+    add-potion-effect: func(player: player-id, effect: effect-spec);
+
+    /// `removePotionEffect` by mob-effect name.
+    remove-potion-effect: func(player: player-id, effect: string);
+
+    /// Current effect state — `(amplifier, duration-ticks)` while active.
+    has-effect: func(player: player-id, effect: string) -> option<tuple<s32, s32>>;
+
+    /// Current XP level (`player.getLevel`).
+    xp-level: func(player: player-id) -> s32;
+
+    /// `giveExpLevels`.
+    give-exp-levels: func(player: player-id, levels: s32);
+
+    /// `setRespawnLocation` — the lobby spawn.
+    set-respawn-location: func(player: player-id, pos: block-pos);
+
+    /// `player.setVelocity`.
+    set-velocity: func(player: player-id, velocity: vec3);
+
+    /// `setFireTicks`.
+    set-fire-ticks: func(player: player-id, ticks: s32);
+
+    /// Kick the player with a JSON text reason.
+    kick: func(player: player-id, reason: text);
+
+    /// Generic attribute base write — `step_height`,
+    /// `block_interaction_range`, `entity_interaction_range`, `scale`,
+    /// `max_health`.
+    set-attribute: func(player: player-id, attribute: string, value: f64);
+
+    /// Online players within `radius` of `center` (`getNearbyEntities` for
+    /// the golem hammer); `exclude` skips the caster.
+    players-within: func(center: vec3, radius: f64, exclude: player-id) -> list<player-id>;
+
+    /// `player.getTargetBlockExact(maxDist)` — ray-traced target block or
+    /// none past `max-dist`.
+    get-target-block-exact: func(player: player-id, max-dist: f64) -> option<block-pos>;
+
+    /// Deal damage bypassing protections (`player.damage(amount)`).
+    damage: func(player: player-id, amount: f32);
+
+    /// Action bar (`sendActionBar`).
+    send-action-bar: func(player: player-id, message: text);
+
+    /// Title + subtitle + times.
+    send-title: func(player: player-id, title: title-spec);
+
+    /// The `minecraft:brand` the client sent at join
+    /// (`player.getClientBrandName()`); none = unknown/never advertised.
+    get-client-brand-name: func(player: player-id) -> option<string>;
+
+    /// `Bukkit.getOfflinePlayer(name)` + `hasPlayedBefore()` —
+    /// `(player-id, name)` of a player who has played on this server, none
+    /// otherwise.
+    offline-player: func(name: string) -> option<tuple<player-id, string>>;
+
+    /// `player.teleport(location)` into the location's own world — Bukkit's
+    /// cross-world `Player.teleport(Location)`. A different level queues the
+    /// dimension change (as the UHC host does), the same-level case moves at
+    /// once. Returns false for an unknown player or world (nothing moves).
+    teleport-in: func(player: player-id, to: location) -> bool;
+
+    /// The dimension id of the level the player is in (`player.getWorld()`).
+    /// None when the player is offline.
+    world-of: func(player: player-id) -> option<world-id>;
+
+    /// `player.getLocation()` — feet position, yaw and pitch, with the
+    /// player's current world. None when the player is offline.
+    position: func(player: player-id) -> option<location>;
+
+    /// R-NEW-WSG7 — `player.set-chat-name`: the name slot a chat line shows
+    /// for this sender, replacing the profile name in the vanilla
+    /// `<%s> %s` chat type and in the LPC `{name}` token
+    /// (`GameMode::chat_name`, the mode-owned identity override).
+    ///
+    /// The compiled UHC mode answers that hook from its own game state
+    /// (`plugins/lib/uhc/src/chat_identity.rs` `chat_name`: the LuckPerms prefix/suffix
+    /// around the Teams Reveal `<obf>` scramble); a guest has no `Server` and
+    /// the hook takes `&self`, so it cannot be called back into. The guest
+    /// therefore publishes the answer here — `player.set-chat-name` right
+    /// before the line is delivered — and the bridge's `chat_name` reads it
+    /// back. `none` restores the profile name. Stored on the player record,
+    /// read once per chat delivery, never per tick.
+    set-chat-name: func(player: player-id, name: option<text>);
+
+    /// The chat-name override the guest published with `set-chat-name`, or
+    /// `none` (the profile name shows). Read-only: the chat plugin reads it for
+    /// the LuckPerms Chat `{name}` token, as `GameMode::chat_name` answers it.
+    chat-name: func(player: player-id) -> option<text>;
+
+    /// R132 — the player-name component in an advancement announcement.
+    /// Publish before the announcement; `none` clears the guest override.
+    set-advancement-name: func(player: player-id, name: option<text>);
+
+    /// Mirror AutoTeamChat's `/chat team` channel flag of `player` into the host
+    /// (`Server.team_chat`). The chat plugin owns the channel and writes this flag;
+    /// the compiled FAQ gate reads it through `server.chat-auto-team-chat`.
+    set-chat-team-channel: func(player: player-id, on: bool);
+
+    /// `Player.performCommand(command)` (no leading `/`) as `player`, with the
+    /// player's own op level: how AutoTeamChat and the `@` route run `/teammsg`.
+    /// Returns the lines the command printed to the sender, joined with `\n`
+    /// (empty when it printed none). The command's own effects, such as the team
+    /// line, are delivered by the host.
+    perform-command: func(player: player-id, command: string) -> string;
+
+    /// Count one chat line a plugin delivered itself against the player's chat
+    /// spam budget, as vanilla `broadcastChatMessage` does
+    /// (`ServerGamePacketListenerImpl.java:1738-1740`, `detectChatRateSpam`).
+    /// The host counts only lines it broadcasts, so a line the chat plugin
+    /// cancels from the vanilla path calls this instead.
+    count-chat-spam: func(player: player-id);
+
+    /// `player.getVelocity()` — the server-sent `deltaMovement`. None when
+    /// the player is offline.
+    velocity: func(player: player-id) -> option<vec3>;
+
+    /// `player.getFallDistance()`. None when the player is offline.
+    get-fall-distance: func(player: player-id) -> option<f64>;
+
+    /// `player.setFallDistance(distance)`.
+    set-fall-distance: func(player: player-id, distance: f64);
+
+    /// `player.getAbsorptionAmount()`. None when the player is offline.
+    get-absorption: func(player: player-id) -> option<f32>;
+
+    /// `player.setAbsorptionAmount(amount)`; a negative amount is stored as 0.
+    set-absorption: func(player: player-id, amount: f32);
+
+    /// `player.getAllowFlight()`, `isFlying()` and `getFlySpeed()`. None when
+    /// the player is offline.
+    get-flight: func(player: player-id) -> option<flight>;
+
+    /// `player.setAllowFlight` + `setFlying` + `setFlySpeed`. `flying` is
+    /// clamped to `allow` (a player who may not fly is not flying), the fly
+    /// speed is clamped to [-1, 1], and the abilities packet is re-sent.
+    /// Changing the gamemode clears `allow` back to the gamemode's own rule,
+    /// as Bukkit does.
+    set-flight: func(player: player-id, flight: flight);
+
+    /// `player.setStatistic(statistic, value)`. `name` is a bare custom
+    /// statistic ("minecraft:jump") or a typed one "<category>:<entry>"
+    /// ("mined:minecraft:stone", "used:minecraft:bow").
+    set-statistic: func(player: player-id, name: string, value: s32);
+
+    /// `player.isSneaking()` — the SHIFT bit of the player's shared flags.
+    is-sneaking: func(player: player-id) -> bool;
+
+    /// `player.hasPlayedBefore()` for a uuid: true when the player is online
+    /// or `<world>/playerdata/<uuid>.dat` exists (or is queued).
+    has-played-before: func(player: player-id) -> bool;
+
+    /// `player.getItemOnCursor()` — the open menu's carried stack when a menu
+    /// is open, else the inventory cursor. Zero-length = air. None when the
+    /// player is offline.
+    get-cursor-stack: func(player: player-id) -> option<item-stack>;
+
+    /// `player.setItemOnCursor(stack)`; a zero-length stack clears it.
+    set-cursor-stack: func(player: player-id, stack: item-stack);
+
+    // --- R-NEW-WasmSuiteMisc: a write into the OPEN menu's own slots ---
+    //
+    // `GrindstoneExploitListener.onGrindstoneClick`'s MANUAL_ZERO_XP arm
+    // (`GrindstoneExploitListener.java:171-231`) hands the de-enchanted result
+    // over and calls `clearGrinder` (`:312-316`) — writes into the grindstone
+    // menu's own input/result slots (`menu.locals`), not the player inventory.
+    // `inventory.set-item` only reaches the player's 46 slots, so a guest could
+    // neither clear the grinder nor place the handout.
+
+    /// `AbstractContainerMenu.getSlot(raw-slot).set(stack)` on the menu the
+    /// player has open, then the slot diff. `raw-slot` is the menu's own slot
+    /// index (`0`/`1`/`2` are a grindstone's two inputs and result). A
+    /// zero-length stack clears the slot. Returns whether a slot was written —
+    /// false with no menu open, an out-of-range slot, or a player inventory
+    /// slot (those go through `inventory.set-item`).
+    set-open-menu-slot: func(player: player-id, slot: u32, stack: item-stack) -> bool;
+
+    /// `GameLifecycleService.countCurrency` — the total count of `item`
+    /// ("minecraft:diamond") over the storage contents and the offhand.
+    count-item: func(player: player-id, item: string) -> s32;
+
+    /// `AttributeInstance.addPermanentModifier` on `attribute` ("minecraft:
+    /// max_health"). False when the player has no such attribute or the
+    /// modifier id is already present.
+    add-attribute-modifier: func(player: player-id, attribute: string, modifier: attribute-modifier) -> bool;
+
+    /// `AttributeInstance.removeModifier(id)`. False when the attribute or
+    /// the modifier is absent.
+    remove-attribute-modifier: func(player: player-id, attribute: string, id: string) -> bool;
+
+    /// `AttributeHelper.resetAttribute(player, attribute)`: the base value goes
+    /// back to the attribute's vanilla default (the `Attributes` registry, e.g.
+    /// `jump_strength` 0.42). False for an unknown attribute, which changes
+    /// nothing (Bukkit ignores a null `Attribute`).
+    reset-attribute: func(player: player-id, attribute: string) -> bool;
+
+    /// `player.getCooldown(group)` — ticks left on an item cooldown group
+    /// ("minecraft:ender_pearl"); 0 when none.
+    get-item-cooldown: func(player: player-id, group: string) -> s32;
+
+    /// `player.setCooldown(group, ticks)`; sends `ClientboundCooldown`, and
+    /// 0 clears the group.
+    set-item-cooldown: func(player: player-id, group: string, ticks: s32);
+
+    /// Rebuild a dead player as alive — the vanilla `ServerPlayer` respawn
+    /// (`PlayerList.respawn`, `PlayerList.java:388-452`, which the server's
+    /// `gameplay::health::respawn` implements): the player comes back at its
+    /// respawn location (or the shared spawn when its respawn block is gone),
+    /// health at the `max_health` attribute, absorption, food, exhaustion and
+    /// effects reset, fire out, pose standing, and the client is sent the
+    /// `Respawn` sequence. False, changing nothing, when the player is not
+    /// dead or not online (an alive request is ignored, as
+    /// `ServerGamePacketListenerImpl.handleClientCommand` does, `:1898-1900`).
+    respawn: func(player: player-id) -> bool;
+
+    /// R-NEW-WSG1 — `Player.transfer(host, port)` (`Transfer24hCommand.java:58`):
+    /// the vanilla `ClientboundTransferPacket`. The guest has no packet send of
+    /// its own, so the transfer the UHC main server offers needs this host call.
+    transfer: func(player: player-id, host: string, port: u32);
+
+    /// The `ClientInformation` the client declared (locale, declared view
+    /// distance, chat visibility and colours, skin parts, main hand, text
+    /// filtering, server listings, particle status). None when the player is
+    /// offline. The effective view distance is not here: `view-distance` is the
+    /// raw declared value.
+    get-client-options: func(player: player-id) -> option<client-options>;
+
+    /// The plugin-message channels the client registered with
+    /// `minecraft:register` and not removed with `minecraft:unregister`, sorted.
+    /// Empty when none, or the player is offline.
+    get-plugin-channels: func(player: player-id) -> list<string>;
+
+    /// The protocol version the client declared in its handshake
+    /// (`Player#getProtocolVersion`). None when the player is offline.
+    get-protocol-version: func(player: player-id) -> option<s32>;
+
+    /// The host and port the client typed to reach the server (handshake,
+    /// before any proxy rewrite). None when the player is offline.
+    get-connect-host: func(player: player-id) -> option<connect-host>;
+
+    /// Paper `Player#hideEntity`: `viewer` stops tracking `entity` (its spawn and every
+    /// later update), and the entity is removed from the viewer's client. The hide is
+    /// kept across re-tracking: the entity is not paired with the viewer again until
+    /// `show-entity`. A viewer hiding itself is refused. False for an unknown viewer or
+    /// a self-hide; a hide of an entity the viewer already cannot see still succeeds.
+    hide-entity: func(viewer: player-id, entity: entity-id) -> bool;
+
+    /// Paper `Player#showEntity`: undoes `hide-entity`; the viewer tracks the entity
+    /// again when it is in range. False for an unknown viewer.
+    show-entity: func(viewer: player-id, entity: entity-id) -> bool;
+
+    /// Hide `subject`'s tab-list entry from `viewer`: the viewer gets a `PlayerInfoRemove`
+    /// now and no later tab update for the subject (join replay, display name, game mode)
+    /// until `show-tab-entry`. The `list` command honours the same hide. A self-hide is refused. False for an
+    /// unknown viewer or subject.
+    hide-tab-entry: func(viewer: player-id, subject: entity-id) -> bool;
+
+    /// Undo `hide-tab-entry`: the viewer gets the subject's tab entry back when the subject
+    /// is online. False for an unknown viewer.
+    show-tab-entry: func(viewer: player-id, subject: entity-id) -> bool;
+
+    /// Flag the player `uuid` (hyphenated; online or not) hidden by default, or clear the flag. While set, the
+    /// host leaves that player out of every NEW viewer's join replay and tracking, and the newcomer starts with
+    /// the same pairs hidden (no packets go to existing viewers). A guest shows the pairs again with
+    /// `show-entity`/`show-tab-entry`. False for an unparseable uuid.
+    set-hidden-by-default: func(uuid: string, hidden: bool) -> bool;
+
+    /// Whether the player `uuid` (hyphenated; online or not) is flagged hidden by default. A guest that announces
+    /// joins and quits leaves a flagged player's line unsent: the flag is SuperVanish's vanish, and its fake join and
+    /// quit lines replace the real ones. False for an unparseable uuid.
+    is-hidden-by-default: func(uuid: string) -> bool;
+
+    /// A game-profile property (`GameProfile.properties`, e.g. the skin `textures`): its name,
+    /// its value, and the signature when the profile carries one.
+    record profile-property {
+        name: string,
+        value: string,
+        signature: option<string>,
+    }
+
+    /// The address the client connected from (`Player#getAddress`): the IP text and the port.
+    /// Behind a Velocity proxy this is the forwarded address. None when offline.
+    get-remote-address: func(player: player-id) -> option<tuple<string, u16>>;
+
+    /// The game profile's properties (`Player#getPlayerProfile().getProperties()`), in the
+    /// order the login delivered them. Empty when offline or when there are none.
+    get-profile-properties: func(player: player-id) -> list<profile-property>;
+
+    /// The explicit permission verdict for `node` (the LuckPerms snapshot, then the
+    /// permission cache), `none` when no verdict is set. Ops' implicit grants are not
+    /// included: `has-permission` answers those; this answer lets a guest apply
+    /// first-verdict-wins over a node list the way plugin.yml defaults do.
+    explicit-permission: func(player: player-id, node: string) -> option<bool>;
+
+    /// `Player.isOp()`: the operator level is above 0. False for an unknown player.
+    is-op: func(player: player-id) -> bool;
+
+    /// `Player.getOp` level (0 for a non-operator, 0 for an unknown player). The WorldEdit
+    /// fallback reads `>= 2` when no explicit verdict is set.
+    op-level: func(player: player-id) -> u8;
+
+    /// `Player.getInventory().addItem` of `count` of `item` (a registry name, `minecraft:…`). Err
+    /// for an unknown item, an unknown player or an offline player.
+    give-item: func(player: player-id, item: string, count: u32) -> result<_, string>;
+    /// `player.push-resource-pack` — `ClientboundResourcePackPushPacket` to one online
+    /// player. `id` is the pack UUID and `hash` the SHA-1 hex (at most 40 characters);
+    /// `prompt` is the accept dialog's text. Returns false for an offline player or a
+    /// malformed UUID. The client's answer arrives as `resource-pack-status` events.
+    push-resource-pack: func(player: player-id, id: string, url: string, hash: string, required: bool, prompt: option<text>) -> bool;
+
+    /// `player.pop-resource-pack` — `ClientboundResourcePackPopPacket`: removes the pack
+    /// `id`, or every pushed pack when `id` is none. An offline player is ignored.
+    pop-resource-pack: func(player: player-id, id: option<string>);
+
+    /// Hold the player's `Pose` (GSit's `/lay`, `/bellyflop` and `/crawl`): `pose` is "standing",
+    /// "crouching", "swimming" or "sleeping". `Player.updatePlayerPose` (`Player.java:343-360`) keeps
+    /// it instead of the pose it would pick and skips its fit checks, so the bounding box, the eye
+    /// height and the pose every viewer is sent all follow it. `none` releases it: the next pose update
+    /// picks the vanilla pose again. The player's own client still picks its own pose every tick, so a
+    /// crawl also needs a block above the head on that client (`send-block-change`). Not saved: a
+    /// rejoin starts released. False for an unknown player or another pose name.
+    set-forced-pose: func(player: player-id, pose: option<string>) -> bool;
+
+    /// Bukkit `Player.sendBlockChange(location, data)`: a `ClientboundBlockUpdate` of `state` (the
+    /// `world.get-block` syntax) at `pos` to this player's client only, in the player's own level. The
+    /// world is not changed; the next real update of the cell, or a chunk resend, replaces it on that
+    /// client, and re-sending the real state (`world.get-block`) undoes it. False for an unknown player
+    /// or an unparsable state.
+    send-block-change: func(player: player-id, pos: block-pos, state: block-state) -> bool;
+}

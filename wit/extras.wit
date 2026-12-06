@@ -1,0 +1,42 @@
+package beichenmc:plugin@0.14.0;
+
+/// `GameHost` methods with no Bukkit/Paper analogue — chunk pregen pins,
+/// the seeded RNG and the parked-death drain. The Meetups-only arena journal
+/// and tick probes live in `meetups`.
+interface extras {
+    use events.{player-death-event};
+
+    /// Whether the chunk column at (cx,cz) is generated+ready
+    /// (`ChunkPregen.isDone` per-chunk check).
+    chunk-ready: func(cx: s32, cz: s32) -> bool;
+
+    /// Request async generation of a chunk (pregen batch — host schedules;
+    /// `chunk-ready` polls completion). Idempotent.
+    request-chunk: func(cx: s32, cz: s32);
+
+    /// Drop a pin taken via `request-chunk`; the chunk unloads again once
+    /// nothing else holds it. Chunks never pinned (user `/forceload`
+    /// entries) are left alone.
+    release-chunk: func(cx: s32, cz: s32);
+
+    /// Deterministic RNG — seeded by the server at round start. The guest
+    /// wraps this in a `rand::RngCore` adapter with a pinned consumption
+    /// contract: `next_u64` = one host draw; `next_u32` = the low 32 bits
+    /// of one host draw; `fill_bytes` = successive host draws serialized
+    /// little-endian. Cross-build stream equality with the compiled mode
+    /// therefore holds only for `next_u64`-aligned draws (e.g.
+    /// `next_u64() % n`); `next_u32`/`fill_bytes` consumers and rand's
+    /// generic samplers (`random_range`, `SliceRandom::shuffle`, `choose` —
+    /// `usize` is 32-bit on wasm32) draw differently and diverge.
+    rng-u64: func() -> u64;
+
+    /// Drain `Server.pending_death_events` — deaths that fired while a
+    /// guest call held the game object (host-driven damage inside the
+    /// mode's own `on_tick`). The compiled mode drains them at the top of
+    /// its tick (`plugins/lib/meetups/src/game.rs` `on_tick`) and replays them
+    /// through `Meetups::on_death`; the guest ports that drain here.
+    /// Take-and-clear, oldest first; the `keep-drops`/`show-death-message`
+    /// outputs of the returned records are ignored (the scatter already
+    /// ran, as in the compiled replay).
+    take-pending-deaths: func() -> list<player-death-event>;
+}

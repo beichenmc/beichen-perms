@@ -1,0 +1,6 @@
+package beichenmc:plugin@0.14.0;
+
+/// Wall-clock time source (server epoch millis).
+interface clock {
+    now-millis: func() -> s64;
+}

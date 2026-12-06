@@ -1,0 +1,16 @@
+package beichenmc:plugin@0.14.0;
+
+/// Per-plugin task scheduler. Tasks fire as `on-task(task)` on the tick
+/// thread; ids are per plugin.
+interface scheduler {
+    /// Run `on-task` once after `delay-ticks` server ticks; returns the
+    /// task id.
+    run-task-later: func(delay-ticks: u32) -> u32;
+
+    /// Run `on-task` every `period-ticks` ticks, first after `delay-ticks`;
+    /// returns the task id.
+    run-task-timer: func(delay-ticks: u32, period-ticks: u32) -> u32;
+
+    /// Cancel a pending task (no-op for unknown ids).
+    cancel-task: func(task: u32);
+}

@@ -1,0 +1,33 @@
+package beichenmc:plugin@0.14.0;
+
+/// `MeetupsHost` methods with no Bukkit/Paper analogue: the arena block
+/// journal and the tick-watchdog probes. Only the Meetups guest uses them;
+/// chunk pins and the seeded RNG stay in `extras` (base).
+interface meetups {
+    use types.{bounding-box, block-pos};
+
+    /// Arm the arena block journal for a round cell (first-write originals
+    /// of every block the round touches are kept so `restore-block-journal`
+    /// can undo them when the cell is consumed).
+    begin-block-journal: func(region: bounding-box);
+
+    /// Restore the armed journal (positions inside `exclude` whose original
+    /// was a fluid/air are left to the fill job) and disarm it; returns the
+    /// number of positions written back.
+    restore-block-journal: func(exclude: bounding-box) -> u32;
+
+    /// Journal-restore writes still queued for the server's per-tick batch (0
+    /// once the restore has drained). A round may not use the consumed arena
+    /// cell until this reads 0.
+    journal-restore-pending: func() -> u32;
+
+    /// Profiler/watchdog tick section: mark the start of the named
+    /// `on-task`/`on_tick` section (a free-form label — the server keeps
+    /// per-label totals for `/tps phases` and `/profiler`, and publishes
+    /// it as the tick watchdog's phase probe).
+    tick-section: func(label: string);
+
+    /// Tick-watchdog probe: publish the block being written by the dome
+    /// drain (server forwards to `tick::set_pos`).
+    tick-block-pos: func(pos: block-pos);
+}

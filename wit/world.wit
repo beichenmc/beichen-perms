@@ -1,0 +1,309 @@
+package beichenmc:plugin@0.14.0;
+
+/// Bounded live world access — block reads/writes, borders, gamerules,
+/// time/weather and column queries. Every function carries the target
+/// `world-id`; the bridge supplies the hook's world (the main world for
+/// `GameHost` calls).
+interface %world {
+    use types.{block-pos, block-state, border-spec, difficulty, fill-op, item-stack, player-id, text, vec3, weather-state, world-id, world-info};
+
+    /// One saved level folder snapshot (`LobbyWorldService.listSnapshots`'s
+    /// `Path` plus its directory mtime, `:743-767`).
+    record level-snapshot {
+        /// The snapshot's name, the folder under
+        /// `<plugin data dir>/level-snapshots/`.
+        name: string,
+        /// Directory mtime in epoch milliseconds — the sort key of
+        /// `list-level-snapshots` (`SNAPSHOT_AGE`, `LobbyWorldService.java:759-767`).
+        modified-ms: s64,
+    }
+
+    /// Block state at `pos` as `name[key=value,…]` — only properties that
+    /// differ from the block's default state are printed, so a state
+    /// round-trips through `set-block`. Empty string when the world is
+    /// unknown, the chunk is not loaded, or the position is out of range.
+    get-block: func(%world: world-id, pos: block-pos) -> block-state;
+
+    /// Write a block state (same syntax as `get-block`; omitted properties
+    /// keep the block's defaults). Returns false when the world is unknown,
+    /// the chunk is not loaded, the state string is invalid, or this plugin
+    /// exceeded its write budget (4096 changes per server tick).
+    set-block: func(%world: world-id, pos: block-pos, state: block-state) -> bool;
+
+    /// Atomic batch of block writes applied without physics (`applyFill`).
+    fill: func(%world: world-id, ops: list<fill-op>);
+
+    /// Batch block-state reads (the cost driver for hot loops).
+    get-blocks: func(%world: world-id, positions: list<block-pos>) -> list<block-state>;
+
+    /// Batch block writes; returns the applied count under the same
+    /// 4096-changes-per-tick-per-plugin budget as `set-block`.
+    set-blocks: func(%world: world-id, changes: list<tuple<block-pos, block-state>>) -> u32;
+
+    /// R-NEW-WSG1c — replace every block in the inclusive box `min..=max`
+    /// whose state string (the `get-block` form) is one of `from` with `to`,
+    /// in one native pass (`MeetupFillService.replaceInChunk`'s sweep). Returns
+    /// the number of blocks replaced. A single host call, so the sweep is not
+    /// bounded by the per-tick block-write budget; it is bounded by the box.
+    /// Returns 0 when the world is unknown, `to` is not a valid state, the
+    /// box is empty, or the box exceeds the host's volume cap (1,000,000
+    /// cells — the scan is synchronous on the tick thread, so a bigger sweep
+    /// must go through `region-jobs` instead).
+    replace-blocks: func(%world: world-id, min: block-pos, max: block-pos, matching: list<block-state>, to: block-state) -> u32;
+
+    /// World border mutation.
+    set-world-border: func(%world: world-id, border: border-spec);
+
+    /// Current world border size (the stepper reads it each interval).
+    world-border-size: func(%world: world-id) -> f64;
+
+    /// Full border geometry (`WorldBorder.getCenterX/getCenterZ/getMinX/…`).
+    /// The `BorderTp` service needs it to decide which side a player left
+    /// through; `world-border-size` alone cannot answer that off-centre.
+    get-world-border: func(%world: world-id) -> border-spec;
+
+    /// `world.setGameRule(name, value)`.
+    set-game-rule: func(%world: world-id, name: string, value: string);
+
+    /// `WorldCreator.createWorld` — load an extra level at runtime under a
+    /// free dimension key. The level reuses `minecraft:overworld` as its
+    /// dimension type, so the client needs no registry data; it joins
+    /// `Login.levels` for anyone joining afterwards.
+    ///
+    /// `void` selects the terrain source: true = the empty-chunk path
+    /// (Paper's `VoidChunkGenerator`), false = the level's preset generator.
+    /// None when the key is not a valid identifier, that dimension is already
+    /// loaded, or the id space is exhausted.
+    create-level: func(key: string, void: bool) -> option<world-id>;
+
+    /// `WorldCreator.createWorld` with a named vanilla dimension type. The
+    /// level takes that type's sky, ambient light, height and day cycle, and
+    /// its `login`/`respawn` carry the type's id in the synced
+    /// `minecraft:dimension_type` registry. Region files already under
+    /// `<world>/dimensions/<namespace>/<path>` are loaded. `dimension-type` is
+    /// a vanilla id: `minecraft:overworld`, `minecraft:the_nether`,
+    /// `minecraft:the_end` or `minecraft:overworld_caves`. `void` as in
+    /// `create-level`. None for an unknown type, a key already in use, or an
+    /// invalid key.
+    create-level-typed: func(key: string, dimension-type: string, void: bool) -> option<world-id>;
+
+    /// `Bukkit.unloadWorld(world, save = true)` — flush and drop a runtime
+    /// level. Refuses the overworld and any level that still has a player in
+    /// it. Cross-level `player.teleport` calls made earlier in the same plugin
+    /// call are applied first, so "move the players out, then unload" works in
+    /// one call. Returns whether the level was unloaded.
+    unload-level: func(%world: world-id) -> bool;
+
+    /// `world.setFullTime` (None keeps the time) + storm flags
+    /// (`setStorm`/`setThundering`).
+    set-time-and-weather: func(%world: world-id, time: option<s64>, storm: bool, thunder: bool);
+
+    /// Feet position for a spawn/spread point, or none (liquid/void/no
+    /// floor — `VenueManager.groundAt` semantics).
+    ground-at: func(%world: world-id, x: s32, z: s32) -> option<vec3>;
+
+    /// Deterministic floor at `fill_y+1` — the "no ground anywhere" fallback
+    /// (lobby spawn).
+    safe-spawn: func(%world: world-id, x: s32, z: s32) -> vec3;
+
+    /// World top Y for a column (`highestBlockYAt`/`getHeight`).
+    highest-block-y: func(%world: world-id, x: s32, z: s32) -> s32;
+
+    /// Biome temperature at a position (`World#getTemperature` at sample-y).
+    get-temperature: func(%world: world-id, pos: block-pos) -> f64;
+
+    /// Biome name at a position (climate rotation exact-biome reject).
+    biome-at: func(%world: world-id, pos: block-pos) -> string;
+
+    /// `world.setSpawnLocation` — the lobby surface becomes world spawn.
+    set-spawn-location: func(%world: world-id, pos: block-pos);
+
+    /// `world.getDifficulty() == PEACEFUL` — the TIME_BOMB manual-damage gate.
+    difficulty-is-peaceful: func(%world: world-id) -> bool;
+
+    /// A PLAYER_HEAD block carrying a victim's skin (death pedestal) —
+    /// `Skull.setPlayerProfile`; `set-block` can't carry the profile.
+    set-player-head: func(%world: world-id, pos: block-pos, name: string);
+
+    /// Chest contents for scenario death chests (chest block + item list +
+    /// owner lock). `facing` is the chest block's `facing` property value
+    /// ("north"/"south"/"east"/"west"); `half` is its `type` property value
+    /// for double chests ("left"/"right"), none = single chest; `lock` is
+    /// the killer-uuid chest lock (none = unlocked).
+    set-chest-contents: func(%world: world-id, pos: block-pos,
+        stacks: list<item-stack>, facing: string, half: option<string>,
+        lock: option<player-id>);
+
+    /// A named loot chest (`LootCratesScen`, `ChestBlockEntity` with a
+    /// `CustomName`): places a `minecraft:chest` with the `facing` property,
+    /// `name` as its custom name (a JSON text component, `Text`), and `stacks`
+    /// in slots 0.. (a zero-length stack is air, so its slot stays empty). False,
+    /// with nothing written, when `%world` is unknown or the block cannot be placed.
+    set-chest-named: func(%world: world-id, pos: block-pos, name: text,
+        stacks: list<item-stack>, facing: string) -> bool;
+
+    /// Every loaded level (`Bukkit.getWorlds()`), overworld first, then in
+    /// load order.
+    list-worlds: func() -> list<world-info>;
+
+    /// The level's spawn point as a block position (`World.getSpawnLocation`
+    /// — `level_dat.spawn`). None for an unknown world.
+    spawn-location: func(%world: world-id) -> option<block-pos>;
+
+    /// `(min-height, max-height)` of the level (`World.getMinHeight` and
+    /// `getMaxHeight`; the max is exclusive). None for an unknown world.
+    height-range: func(%world: world-id) -> option<tuple<s32, s32>>;
+
+    /// `World.getTime()` — the level's day time in ticks. None for an
+    /// unknown world.
+    get-time: func(%world: world-id) -> option<s64>;
+
+    /// The level's weather (`World.hasStorm`, `isThundering` and the
+    /// weather durations). None for an unknown world.
+    get-weather: func(%world: world-id) -> option<weather-state>;
+
+    /// `World.setStorm`, `setThundering`, `setWeatherDuration` and
+    /// `setThunderDuration`: writes the level's `WeatherData`. The overworld
+    /// also mirrors its flags and sends the weather game events, as
+    /// `set-time-and-weather` does. An unknown world is a no-op.
+    set-weather: func(%world: world-id, weather: weather-state);
+
+    /// `World.setDifficulty`. The server carries one difficulty
+    /// (`config.difficulty`), so the value applies server-wide and every
+    /// client is sent `ChangeDifficulty`. An unknown world is a no-op.
+    set-difficulty: func(%world: world-id, difficulty: difficulty);
+
+    /// `World.getHighestBlockYAt(x, z, heightMap)` — the Y of the highest
+    /// non-air block of the column for the named heightmap: "WORLD_SURFACE",
+    /// "OCEAN_FLOOR", "MOTION_BLOCKING" or "MOTION_BLOCKING_NO_LEAVES".
+    /// Unlike `highest-block-y` (the first available row), this is the block
+    /// itself, so it is that row minus one. None for an unknown world, an
+    /// unknown heightmap, or a column whose chunk is not loaded.
+    highest-block-y-with: func(%world: world-id, x: s32, z: s32, heightmap: string) -> option<s32>;
+
+    /// Pins and queues the load of one chunk in the named level (the
+    /// `ensure_chunk` path). The overworld pin is the one
+    /// `extras.request-chunk` takes. An unknown world is a no-op.
+    request-chunk-in: func(%world: world-id, cx: s32, cz: s32);
+
+    /// Drops a pin taken by `request-chunk-in`; the chunk unloads again once
+    /// nothing else holds it. Chunks the pin did not create are left alone.
+    release-chunk-in: func(%world: world-id, cx: s32, cz: s32);
+
+    /// `WorldBorder.setSize(target-size, SECONDS, seconds)` with a safe-zone
+    /// buffer: the size interpolates from its current value to `target-size`
+    /// over `seconds` (`ClientboundSetBorderLerpSize`, `lerp_time` in
+    /// milliseconds) and `damage-buffer` becomes the safe zone. Vanilla
+    /// `WorldBorder.java` `setSize`. An unknown world is a no-op.
+    move-world-border: func(%world: world-id, target-size: f64, seconds: s64,
+        damage-buffer: f64);
+
+    /// `World.getGameRuleValue(name)` as its string form (`"true"`/`"false"`
+    /// for a boolean rule, the decimal value for an integer rule). None for an
+    /// unknown rule or an unknown world. Vanilla `GameRules.java`.
+    get-game-rule: func(%world: world-id, name: string) -> option<string>;
+
+    /// `ServerLevel.levelEvent(event, pos, data)` (`World.playEffect`): the
+    /// level event reaches the players within 64 blocks of `pos`
+    /// (`LEVEL_EVENT_FLUSH`). `2001` is the block-break effect. An unknown world
+    /// is a no-op.
+    level-event: func(%world: world-id, event: s32, pos: block-pos, data: s32);
+
+    /// `create-level-typed` from a bundled level, the guest-side half of Java's
+    /// `LobbyWorldService.installBundledWorld` (`LobbyWorldService.java:586-640`):
+    /// the ZIP archive `bundle` — a path inside this plugin's data directory
+    /// (`<plugins_dir>/<plugin>/lobby/uhcmundo_lobby.zip`), confined like
+    /// `storage.read-config` — is unpacked into
+    /// `<world>/dimensions/<namespace>/<path>` first (a legacy top-level
+    /// `DIM1/` folder, the layout Bukkit archives ship in, is stripped; the
+    /// level-root `level.dat`, `level.dat_old`, `uid.dat` and
+    /// `paper-world.yml` are skipped), then the level is created exactly as
+    /// `create-level-typed` creates it. Region files already present there are
+    /// loaded and the unpack is skipped, so a second call after a restart costs
+    /// nothing. Vanilla's ender-dragon init is suppressed when the created
+    /// level is the End type (`ServerLevel.java:297-300` gates it on
+    /// `DimensionType.hasEnderDragonFight`; a bundled lobby is a waiting room,
+    /// as the compiled adapter's `ensure_lobby_level` treats it). None when the
+    /// bundle is absent, unreadable, holds no region data, the dimension type
+    /// is unknown, the key is in use, or the key is not a valid identifier.
+    create-level-from-bundle: func(key: string, bundle: string, dimension-type: string) -> option<world-id>;
+
+    /// Create level `key` as the named vanilla dimension type with the
+    /// ender-dragon fight a dragon-fight type would start suppressed, and no
+    /// generator data of its own (`DimensionType.hasEnderDragonFight`,
+    /// `ServerLevel.java:297-300`; `LobbyWorldService.createLobbyWorld` over a
+    /// folder that holds no region data). R-NEW-wsg4 — the guest's half of
+    /// `ensure_lobby_level`: a lobby with no bundled stadium is still a level
+    /// (the compiled adapter always creates it, and the deck is built into it).
+    /// None for an unknown type or a key in use / invalid.
+    create-void-level: func(key: string, dimension-type: string) -> option<world-id>;
+
+    /// Copy the level's dimension folder into the plugin's data directory as
+    /// `level-snapshots/<name>/` (`LobbyWorldService.snapshotLobby`,
+    /// `:646-741`): the tree is copied file by file, `session.lock` skipped
+    /// and the plugin's data subtree skipped (this port keeps the data folder
+    /// inside the world container, Java's is outside it). A loaded level has
+    /// its pending chunk, entity and POI writes flushed first
+    /// (`ServerLevel.save`, `ServerLevel.java:879-899`). `name` must be one
+    /// path component (no `/`, no `\`, no `..`, not empty); a name that
+    /// already exists is an error (`Files.exists` in the loop at `:669-677`
+    /// picks a suffix, a plugin supplies its own names, so a collision is
+    /// reported instead). `key` is a level key this server accepts for
+    /// `create-level-typed`; `minecraft:overworld`, `minecraft:the_nether` and
+    /// `minecraft:the_end` are refused — their folder is the level root or the
+    /// server's own, never a plugin's. `Err` for a refused key or name, a
+    /// folder with no region data, or a failed copy (a partial snapshot is
+    /// removed).
+    snapshot-level-files: func(key: string, name: string) -> result<_, string>;
+
+    /// The plugin's snapshots, newest first (`LobbyWorldService.listSnapshots`,
+    /// `:743-756`: directory mtime, then the name, reversed). Empty when no
+    /// snapshot was taken.
+    list-level-snapshots: func() -> list<level-snapshot>;
+
+    /// Delete the snapshot `name` (`LobbyWorldService`'s `deleteTree`,
+    /// `:626-638`). `Err` for a name that is not one path component or names
+    /// no snapshot.
+    remove-level-snapshot: func(name: string) -> result<_, string>;
+
+    /// Replace the dimension folder's contents with the snapshot's
+    /// (`LobbyWorldService.restoreLobby`'s copy, `:844-897`): the snapshot is
+    /// copied over the folder file by file, so a file the snapshot does not
+    /// hold stays where it is — the copy never deletes first, exactly as the
+    /// pre-cutover UHC `restore_lobby` (removed with the compiled UHC, 2026-11-12)
+    /// does. The level must not be loaded (`unload-level` first): a loaded
+    /// level is an error and nothing is written. `Err` for a refused key or
+    /// name, an unknown snapshot, a loaded level, or a failed copy.
+    restore-level-files: func(key: string, name: string) -> result<_, string>;
+
+    /// Replace the dimension folder's contents with the bundle's, unpacked
+    /// the way `create-level-from-bundle` unpacks it
+    /// (`bundle::unpack_bundle`: a legacy top-level `DIM1/` stripped, the
+    /// level-root metadata skipped) and copied over the folder's files in that
+    /// same not-delete-first order. `bundle` is a path inside the plugin's
+    /// data directory, confined like `storage.read-file`; region files already
+    /// in the folder do not skip the unpack here — a reset always restores the
+    /// bundle. The level must not be loaded. `Err` for a refused key or
+    /// bundle, a bundle that is absent or holds no region data, a loaded
+    /// level, or a failed copy.
+    reset-level-files-from-bundle: func(key: string, bundle: string) -> result<_, string>;
+
+    /// The chiseled bookshelves in the box `min..=max`
+    /// (`LobbyLibraryService.librarySlots`' shelf scan, `:260-273`).
+    /// R-NEW-wsg4 — the lobby library's `library_shelves_in`. `Err("not-resident")`
+    /// when a chunk of the box is not loaded yet (the caller pins it and
+    /// retries); `Err` otherwise for an unknown world.
+    chiseled-shelves: func(%world: world-id, min: block-pos, max: block-pos) -> result<list<block-pos>, string>;
+
+    /// The six slots of the chiseled bookshelf at `pos`
+    /// (`ChiseledBookShelfBlockEntity`'s container). `None` for a position
+    /// that is not a shelf or a non-resident chunk.
+    /// R-NEW-wsg4 — the lobby library's `library_shelf_slots`.
+    chiseled-shelf-slots: func(%world: world-id, pos: block-pos) -> option<list<item-stack>>;
+
+    /// `ChiseledBookShelfBlockEntity.setItem` / `removeItem` (`:90-98`, `:79-88`)
+    /// plus the `updateState` block flags: an empty `stack` clears the slot.
+    /// `false` for `slot >= 6`, a position that is not a shelf, or an unknown
+    /// world. R-NEW-wsg4 — the lobby library's `library_shelf_set`.
+    chiseled-shelf-set: func(%world: world-id, pos: block-pos, slot: u32, stack: item-stack) -> bool;
+}

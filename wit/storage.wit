@@ -1,0 +1,70 @@
+package beichenmc:plugin@0.14.0;
+
+/// Per-plugin namespaced storage. The host persists it (a file/SQLite row
+/// per plugin); plugins just see opaque bytes. `GameHost::data_get`/
+/// `data_set` ride `get`/`set` with the value encoded as UTF-8 YAML text
+/// (`serde_yaml::Value` — scalars today, whole mappings/sequences stay
+/// lossless as YAML); config files are read through `read-config`, and the
+/// data-file calls (`append-file`, `write-file`, `read-file`, `rename-file`,
+/// `remove-file`) take a path relative to the plugin's data directory
+/// (`<plugins_dir>/<plugin>/`, `/` separators): an empty name, an absolute
+/// path, a backslash or any `..` component is refused (`Err`/`None`/`false`).
+interface storage {
+    /// Key/value read; the bytes are the value the plugin stored (YAML
+    /// text for `GameHost::data_get` values).
+    get: func(key: string) -> option<list<u8>>;
+
+    /// Key/value write (the host batches saves like `DataStore`).
+    set: func(key: string, value: list<u8>);
+
+    /// Key/value delete; true when the key existed.
+    delete: func(key: string) -> bool;
+
+    /// Read a config/data file from the plugin's data directory
+    /// (`<plugins_dir>/<plugin>/<name>`); none = absent.
+    read-config: func(name: string) -> option<string>;
+
+    /// Append bytes to a data file in the plugin's data directory
+    /// (`<plugins_dir>/<plugin>/<name>`), creating the file and any missing
+    /// parent directories. `Err` when `name` escapes the data directory or
+    /// the write fails.
+    append-file: func(name: string, data: list<u8>) -> result<_, string>;
+
+    /// Write bytes to a data file, replacing any existing content (missing
+    /// parent directories are created). `Err` when `name` escapes the data
+    /// directory or the write fails.
+    write-file: func(name: string, data: list<u8>) -> result<_, string>;
+
+    /// Read a data file's bytes; `none` = absent, or `name` escapes the data
+    /// directory.
+    read-file: func(name: string) -> option<list<u8>>;
+
+    /// Move a data file, replacing an existing target. `Err` when either
+    /// name escapes the data directory or the move fails.
+    rename-file: func(%from: string, to: string) -> result<_, string>;
+
+    /// Delete a data file; true when it existed. False for an absent file
+    /// or a name that escapes the data directory.
+    remove-file: func(name: string) -> bool;
+
+    /// R-NEW-GuestIntegrations — the regular-file names one level under the
+    /// directory `prefix` inside the plugin's data directory (`""` = the root),
+    /// sorted; a missing directory answers an empty list. The `storage`
+    /// interface has no other directory probe, so this is how a guest finalizes
+    /// data files a previous process left open (the UHC telemetry shards,
+    /// `UhcTelemetryFileStore.finalizeOrphans`). A name that escapes the data
+    /// directory answers an empty list, like `read-file`'s `none`, so a guest's
+    /// boot path needs no error arm.
+    list-files: func(prefix: string) -> list<string>;
+
+    /// The child keys one level under the dotted `prefix`, with the prefix
+    /// removed, sorted (`HostConfigStore.file_names` and the directory probes
+    /// of `plugins/lib/uhc/src/host_config.rs`, `HostConfigService.java:24-100` —
+    /// `/guardarconfig` and `/cargarconfig` list and test
+    /// `host-configs/<name>.yml`). The store is a YAML mapping, not the file
+    /// system, so the answer is that mapping's children: `keys("uhc.host-configs")`
+    /// after writing `uhc.host-configs.base` and `uhc.host-configs.arena`
+    /// answers `["arena", "base"]`. An empty or unknown prefix answers an empty
+    /// list; so does a prefix that names a non-mapping value.
+    keys: func(prefix: string) -> list<string>;
+}

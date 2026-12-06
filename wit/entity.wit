@@ -1,0 +1,473 @@
+package beichenmc:plugin@0.14.0;
+
+/// Non-player entity lifecycle: spawn, remove, ride, pose and region
+/// sweeps. Entity ids are network eids (`Entity.getId()`).
+interface entity {
+    use types.{block-pos, block-state, bounding-box, effect-spec, entity-id, item-stack, location, player-id, spawn-kind, text, vec3, world-id};
+
+    /// Spawn an entity/effect (`SpawnKind` — scenario world mutations).
+    spawn: func(kind: spawn-kind);
+
+    /// Spawn a non-player entity of `kind` (registry id, e.g.
+    /// "minecraft:armor_stand") at `pos` — the vanilla entity position
+    /// (feet), like `/summon`. Only entity types whose behavior is ported
+    /// are accepted (none otherwise). The returned value is the network
+    /// entity id used by `remove`/`mount`/`dismount`/`set-pose`
+    /// (0.2 `entity.spawn`).
+    summon: func(%world: world-id, kind: string, pos: vec3) -> option<entity-id>;
+
+    /// Remove an entity spawned through `spawn`/`summon` (unknown ids and
+    /// players are ignored).
+    remove: func(id: entity-id);
+
+    /// Make `passenger` ride `vehicle` (`Entity.startRiding`). Both sides
+    /// may be players (see `player-info.eid`) or plugin-spawned entities.
+    /// Returns false when either side is missing or already riding.
+    mount: func(passenger: entity-id, vehicle: entity-id) -> bool;
+
+    /// Dismount `id` from its vehicle (no-op when not riding).
+    dismount: func(id: entity-id);
+
+    /// Set the entity's `Pose` (`net/minecraft/world/entity/Pose.java`
+    /// names, e.g. "standing", "crouching", "sitting", "sleeping",
+    /// "swimming", "fall_flying"); unknown names are ignored.
+    set-pose: func(id: entity-id, pose: string);
+
+    /// Clear dropped item entities inside `region` (`finishRound` sweep);
+    /// returns how many item entities were removed.
+    clear-dropped-items: func(region: bounding-box) -> u32;
+
+    /// Count entities of registry `kind` inside `region` (scenario world
+    /// caps).
+    count-entities: func(kind: string, region: bounding-box) -> u32;
+
+    // --- mob attributes and equipment (Bukkit `LivingEntity`) ------------
+
+    /// `LivingEntity#getAttribute(attribute).getBaseValue()`. `attribute` is
+    /// the `minecraft:attribute` registry name (`movement_speed`,
+    /// `max_health`, `attack_damage`, …). None when the entity or attribute
+    /// is unknown.
+    get-attribute: func(id: entity-id, attribute: string) -> option<f64>;
+
+    /// `LivingEntity#getAttribute(attribute).setBaseValue(value)`.
+    /// Returns false when the entity or attribute is unknown. A
+    /// `max_health` write re-clamps current health.
+    set-attribute: func(id: entity-id, attribute: string, value: f64) -> bool;
+
+    /// `EntityEquipment#getItem(slot)` — `slot` is one of "mainhand",
+    /// "offhand", "head", "chest", "legs", "feet", or for a mob "body" (wolf
+    /// armour) and "saddle" (ghast harness). None for an empty slot and for
+    /// a player.
+    get-equipment: func(id: entity-id, slot: string) -> option<item-stack>;
+
+    /// `EntityEquipment#setItem(slot, stack, dropChance)` — the equipment
+    /// write *and* its drop chance in one call, because the two are always
+    /// set together in the plugin's spawn code. `slot` takes the same names as
+    /// `get-equipment`. A zero-length `stack` clears the slot.
+    set-equipment: func(id: entity-id, slot: string, stack: item-stack,
+        drop-chance: f32) -> bool;
+
+    /// `LivingEntity#setHealth` for a non-player (`Entity#setHealth`).
+    /// Returns false when the entity is unknown or not a mob.
+    set-health: func(id: entity-id, health: f32) -> bool;
+
+    /// `LivingEntity#getHealth` for a player or a mob.
+    get-health: func(id: entity-id) -> option<f32>;
+
+    // --- world-aware spawns ---------------------------------------------------
+
+    /// Spawn `kind` in world `%world`, through the same vanilla code path
+    /// `spawn` uses (`SpawnKind`); `spawn` itself always targets the
+    /// overworld. Returns false, and logs why, when the world is unknown. Also
+    /// false when the variant is not implemented for the host (`structure`, an
+    /// unknown falling-block block or projectile kind, an unknown mob name), so
+    /// `true` means something spawned. For `mob`, `%world` applies and the
+    /// variant's own world field is ignored.
+    spawn-in: func(%world: world-id, kind: spawn-kind) -> bool;
+
+    /// `spawn-in` that also returns the network eid of the entity it made
+    /// (`Level.addFreshEntity`). `none` when nothing spawned or the kind makes
+    /// no entity: `explosion` and `structure` make none. `xp-orb` returns the
+    /// last orb of the award split (`ExperienceOrb.awardWithDirection`).
+    spawn-tracked: func(%world: world-id, kind: spawn-kind) -> option<entity-id>;
+
+    // --- entity queries, velocity and naming (`Entity`, `Mob`) ----------------
+
+    /// Every non-player entity of registry `kind` (`minecraft:item`; a bare
+    /// name means the `minecraft` namespace) in `%world`, excluding entities
+    /// already removed (`World.getEntitiesByClass(kind)`). Empty for an
+    /// unknown world.
+    entities-of-kind: func(%world: world-id, kind: string) -> list<entity-id>;
+
+    /// Snapshot of one entity, players included (`Entity.getType`,
+    /// `getUniqueId`, `getWorld`, `getLocation`, `getVelocity`, `getVehicle`,
+    /// `getPassengers`).
+    record entity-info {
+        /// Registry type name (`minecraft:player` for a player).
+        kind: string,
+        /// Canonical UUID string (`Entity.getUniqueId`).
+        uuid: string,
+        /// Dimension id of the entity's level (`minecraft:overworld`).
+        %world: world-id,
+        /// The stored position (`UhcHost::entity_pos`). For an entity made by
+        /// `summon` this is the physics centre: the `summon` position plus half
+        /// the entity's height.
+        pos: vec3,
+        /// `Entity.getVelocity` (`Entity.getDeltaMovement`).
+        velocity: vec3,
+        /// `Entity.getVehicle`; none on foot.
+        vehicle: option<entity-id>,
+        /// `Entity.getPassengers`, in seat order.
+        passengers: list<entity-id>,
+    }
+
+    /// `entity-info` of `id`; none for an unknown id.
+    get-entity-info: func(id: entity-id) -> option<entity-info>;
+
+    /// `Entity.setDeltaMovement(velocity)` (`Entity.java`); for a player also
+    /// the hurt flag that sends the motion (`Player.setVelocity`). False for an
+    /// unknown id.
+    set-entity-velocity: func(id: entity-id, velocity: vec3) -> bool;
+
+    /// `Entity.setCustomName(name)` and `setCustomNameVisible(visible)`
+    /// (synched slots 2 and 3, `Entity.java`) on a non-player entity; `none`
+    /// clears the name. False for an unknown id or a player.
+    set-custom-name: func(id: entity-id, name: option<text>, visible: bool) -> bool;
+
+    /// `Mob.setTarget(target)` (`Mob.java`); `none` clears it. The target must
+    /// be a player: false when `mob` is not a mob, or `target` is unknown or
+    /// not a player.
+    set-mob-target: func(mob: entity-id, target: option<entity-id>) -> bool;
+
+    /// `Tameable.tame(owner)` (`TamableAnimal.setTamed(true)` + `setOwner`) on
+    /// a wolf or a cat. False for an unknown id, a mob that cannot be tamed, or
+    /// a malformed `owner`.
+    tame: func(mob: entity-id, owner: player-id) -> bool;
+
+    /// `LivingEntity.addEffect(new MobEffectInstance(...))` on a mob
+    /// (`LivingEntity.java`), with the effect-spec's flags. Returns whether the
+    /// effect was applied: false for an unknown effect or mob, or an effect the
+    /// mob's type is immune to.
+    add-mob-effect: func(mob: entity-id, effect: effect-spec) -> bool;
+
+    /// `Entity.setInvulnerable(flag)` (`Entity.java`) on a non-player entity.
+    /// False for an unknown id or a player.
+    set-invulnerable: func(id: entity-id, invulnerable: bool) -> bool;
+
+    // --- dropped items and region sweeps --------------------------------------
+
+    /// A dropped item entity (`ItemEntity`, `ItemEntity.java`).
+    record item-entity-info {
+        /// Network entity id.
+        id: entity-id,
+        /// The stored position (see `entity-info.pos`).
+        pos: vec3,
+        /// `ItemEntity.getItem()`; zero-length = air.
+        stack: item-stack,
+    }
+
+    /// Item entities of `%world` whose position lies inside `region` (inclusive
+    /// bounds: the `finishRound` sweep's test). Empty for an unknown world.
+    item-entities: func(%world: world-id, region: bounding-box) -> list<item-entity-info>;
+
+    /// `ItemEntity.setItem(stack)` (`ItemEntity.java`); the item slot (synched
+    /// index 8) is re-sent. A zero-length `stack` makes air. False for an
+    /// unknown id or a non-item entity.
+    set-item-entity-stack: func(id: entity-id, stack: item-stack) -> bool;
+
+    /// `Entity.remove()` on every non-player entity of registry `kind` inside
+    /// `region` (`World.getEntitiesByClass(kind).forEach(remove)`); `kind` is
+    /// named as in `entities-of-kind`. Returns how many were removed; zero for
+    /// an unknown world.
+    remove-entities-of-kind: func(%world: world-id, kind: string, region: bounding-box) -> u32;
+
+    /// `Block.playerDestroy` without a player (`Block.java`, `dropResources`):
+    /// the item drops are rolled with `tool` (loot, enchantments, `match_tool`)
+    /// and spawned at the block, the block is cleared, and no experience is
+    /// dropped (the UHC natural break). False when the world is unknown, the
+    /// block is air, or the block is not destroyable.
+    break-block-naturally: func(%world: world-id, pos: block-pos, tool: option<item-stack>) -> bool;
+
+    /// Bukkit `Sign.setLine` on the front or back side of the sign at `pos`
+    /// (`SignBlockEntity`, `minecraft:sign` or `minecraft:hanging_sign`):
+    /// `lines` replace lines 0 onward in order (lines past the fourth are
+    /// ignored; lines not given keep their text). False when `%world` is
+    /// unknown or `pos` holds no sign block entity.
+    set-sign-text: func(%world: world-id, pos: block-pos, lines: list<text>, front: bool) -> bool;
+
+    /// `LivingEntity.swing(InteractionHand.MAIN_HAND)` on a player
+    /// (`LivingEntity.java`): the swing animation goes to the viewers. No-op for
+    /// an unknown player.
+    swing-main-hand: func(player: player-id);
+
+    // --- villager trades ------------------------------------------------------
+
+    /// One villager trade (`MerchantOffer`, `MerchantOffer.java:11-270`). Each
+    /// cost is an item stack: its item and count are the cost (`ItemCost.itemStack`,
+    /// `ItemCost.java:47-49`). The cost's component predicate travels in its
+    /// `*-predicate` field, encoded as `DataComponentExactPredicate`; the stack's
+    /// component patch carries the same components for guests that read it. On
+    /// a write a set predicate wins over the patch, and a patch without a
+    /// predicate is the predicate. Removed-component entries of a guest-built
+    /// cost are dropped.
+    record merchant-offer {
+        /// First cost (`getBaseCostA`); zero-length = air.
+        base-cost-a: item-stack,
+        /// Second cost (`getCostB`); none = no second cost.
+        cost-b: option<item-stack>,
+        /// Traded result (`getResult`).
+        %result: item-stack,
+        /// Uses so far (`getUses`).
+        uses: s32,
+        /// Use limit (`getMaxUses`).
+        max-uses: s32,
+        /// Villager XP per use (`MerchantOffer.xp`).
+        xp: s32,
+        /// Whether a use grants experience (`rewardExp`).
+        reward-exp: bool,
+        /// Special-price adjustment (`getSpecialPriceDiff`).
+        special-price-diff: s32,
+        /// Demand term of the price (`getDemand`).
+        demand: s32,
+        /// Price multiplier (`getPriceMultiplier`).
+        price-multiplier: f32,
+        /// Component predicate of the first cost, encoded as
+        /// `DataComponentExactPredicate` (`ItemCost.components`). None = no
+        /// predicate; carried unchanged.
+        base-cost-a-predicate: option<list<u8>>,
+        /// Component predicate of the second cost, encoded the same way. None
+        /// when there is no second cost or it has no predicate.
+        cost-b-predicate: option<list<u8>>,
+    }
+
+    /// `Villager.getRecipes()` (`VillagerNerf.java:148`): the offers of villager
+    /// `id`. Empty for an unknown id or a non-villager.
+    villager-offers: func(id: entity-id) -> list<merchant-offer>;
+
+    /// `Villager.setRecipes(offers)` (`CraftMerchant.setRecipes` clears and
+    /// re-adds, `VillagerNerf.java:173`): replaces the whole list. False for an
+    /// unknown id or a non-villager.
+    set-villager-offers: func(id: entity-id, offers: list<merchant-offer>) -> bool;
+
+    // --- loot -----------------------------------------------------------------
+
+    /// Kill-side inputs of a loot roll: the `LootInfo` fields the mob drops use
+    /// (`gameplay/mod.rs`) and their `LootContextParams` slots.
+    record loot-context {
+        /// `ORIGIN` (`LootContextParams.ORIGIN`); none leaves it unset.
+        origin: option<vec3>,
+        /// The credited player (`ATTACKING_ENTITY`, `LAST_DAMAGE_PLAYER`); none
+        /// when nobody is credited.
+        killer: option<player-id>,
+        /// `TOOL`, the stack the killer held; none = empty hand.
+        tool: option<item-stack>,
+        /// The kill was by lightning: the damage type is
+        /// `minecraft:lightning_bolt`, and the blow is not direct.
+        killed-by-lightning: bool,
+    }
+
+    /// Roll the vanilla loot table `table` (`minecraft:entities/zombie`, …) with
+    /// `context` (`LootTable.getRandomItems`, `LootTable.java:126-127`), through
+    /// the loot path mob death drops use. Empty for an unknown table.
+    roll-loot-table: func(table: string, context: loot-context) -> list<item-stack>;
+
+    /// One roll of `table` with the full killer context a QA roll builds
+    /// (`UhcCommand.runTestLoot`, `UhcCommand.java:1372-1381`): `origin` is
+    /// `ORIGIN`, luck is 0, and `subject` is `THIS_ENTITY`, `ATTACKING_ENTITY`
+    /// and `LAST_DAMAGE_PLAYER` (Java's `.killer(target).lootedEntity(target)`),
+    /// so a killer-gated predicate sees the same player a real kill would.
+    /// `none` = the table does not exist (`Bukkit.getLootTable(key) == null`);
+    /// an existing table that rolled nothing answers `some([])`. R97.
+    roll-loot-table-for: func(table: string, origin: vec3, subject: player-id) -> option<list<item-stack>>;
+
+    // --- UHC scenario spawns and mob state (R58-R65) --------------------------
+
+    /// `World.getEntityCount()` (`MobHatManager.java:60`): the entities the
+    /// level `%world` holds. Zero for an unknown world.
+    count-in-world: func(%world: world-id) -> u32;
+
+    /// `Villager.getProfession()` and `getVillagerLevel()` (`VillagerNerf.java:139-165`):
+    /// the profession's registry name (`minecraft:librarian`) and the level
+    /// (1..=5). None for an unknown id and for anything that is not a
+    /// `Villager`: a zombie villager and a wandering trader are not, as
+    /// `getEntitiesByClass(Villager.class)` excludes them.
+    villager-info: func(id: entity-id) -> option<tuple<string, s32>>;
+
+    /// `Entity.setCustomName(name)` alone (synched slot 2, `Entity.java`): `none`
+    /// clears the name, and the visibility flag stays as it is. False for an
+    /// unknown id or a player.
+    set-custom-name-text: func(id: entity-id, name: option<text>) -> bool;
+
+    /// `Entity.setCustomNameVisible(visible)` alone (synched slot 3,
+    /// `Entity.java`): the name text stays as it is. False for an unknown id or
+    /// a player.
+    set-custom-name-visible: func(id: entity-id, visible: bool) -> bool;
+
+    /// `Block.breakNaturally()` (`Block.java`): the block at `pos` is destroyed
+    /// with no experience, and its item drops come back instead of spawning, so
+    /// the caller can run its own drop event over them. `tool` rolls the loot
+    /// (enchantments, `match_tool`). None for an unknown world, an air block or a
+    /// block that cannot be destroyed; the block is left as it was then.
+    break-natural-drops: func(%world: world-id, pos: block-pos,
+        tool: option<item-stack>) -> option<list<item-stack>>;
+
+    /// A mob hat: `world.spawn(player.getLocation(), kind)` configured as
+    /// `MobHatManager.equip` does (`MobHatManager.java:76-108`): silent,
+    /// invulnerable, gravity-less, AI-less, never removed when far away,
+    /// `SCALE = scale`, a baby when `ageable` and the type ages. It is then
+    /// mounted on `player` (`player.addPassenger`). None when the spawn is
+    /// refused: an unknown player, or a type the host cannot make.
+    spawn-hat: func(player: player-id, kind: string, scale: f64, ageable: bool) -> option<entity-id>;
+
+    /// `Entity#setGravity`; non-player entities only. False for an unknown id.
+    set-gravity: func(id: entity-id, gravity: bool) -> bool;
+    /// `LivingEntity#setAI`; mobs only. False for a non-mob.
+    set-ai: func(id: entity-id, ai: bool) -> bool;
+    /// `LivingEntity#setCollidable`; entity pushing, not block collision.
+    /// False for a non-living or unknown entity.
+    set-collidable: func(id: entity-id, collidable: bool) -> bool;
+    /// `Ageable#setAgeLock` / `Tadpole#setAgeLock`; false for other entities.
+    set-age-lock: func(id: entity-id, locked: bool) -> bool;
+    /// Paper `Mob#getPathfinder().moveTo(LivingEntity, speed)`. Uses the mob's
+    /// own navigation. False for invalid ids, different worlds, or no path.
+    move-to: func(id: entity-id, target: entity-id, speed: f64) -> bool;
+
+    /// `world.spawn(pos, TextDisplay.class)` with the `/summon text_display`
+    /// defaults (line width 200, background `0x40000000`, opacity -1), the given
+    /// text, style flags and billboard. None for an unknown world.
+    spawn-text-display: func(%world: world-id, pos: vec3, text: text,
+        style-flags: s8, billboard: u8) -> option<entity-id>;
+
+    /// A `LargeFireball` owned by `shooter` (a player or a tracked entity) and
+    /// spawned in the shooter's level. It flies along the normalised `dir` at
+    /// `speed * 0.1`, explodes with `yield-power` and carries the Biden blast
+    /// marker `(charged, speed)` (`BidenBlastScen`, `LargeFireball.java`). None
+    /// for an unknown shooter.
+    spawn-fireball: func(shooter: entity-id, pos: vec3, dir: vec3, speed: f64,
+        yield-power: f32, charged: bool) -> option<entity-id>;
+
+    /// The owner and the Biden blast marker of a fireball, as
+    /// `(owner, (charged, speed))`. None for an unknown id or an entity that is
+    /// not a fireball; within it, each part is none when unset.
+    fireball-info: func(id: entity-id)
+        -> option<tuple<option<entity-id>, option<tuple<bool, f64>>>>;
+
+    /// Re-owns the fireball to `owner` and re-aims it along the normalised `dir`
+    /// at `speed * 0.1`, updating the marker's speed (`BidenBlastScen`'s
+    /// deflection). False, with nothing changed, when `id` is not a fireball.
+    redirect-fireball: func(id: entity-id, owner: entity-id, dir: vec3, speed: f64) -> bool;
+
+    /// Paper `Entity#teleport(Location)` for a non-player entity: the entity moves to `to`
+    /// (its position, yaw and pitch), and the move sends the position sync and updates
+    /// tracking, so viewers in the new chunks see it and viewers it left lose it. False for
+    /// a player (use `player.teleport`), an unknown id, or a `to` in another world: a
+    /// cross-world move re-creates the entity under a new id in vanilla, so it is refused
+    /// rather than silently changing the id a guest holds.
+    teleport: func(id: entity-id, to: location) -> bool;
+
+    /// `Display.Billboard` (`BillboardConstraints`, ordinal order).
+    enum billboard {
+        fixed,
+        vertical,
+        horizontal,
+        center,
+    }
+
+    /// `ItemDisplayContext` (ordinal order: `none` is 0, `fixed` is 8).
+    enum item-display-context {
+        none,
+        thirdperson-lefthand,
+        thirdperson-righthand,
+        firstperson-lefthand,
+        firstperson-righthand,
+        head,
+        gui,
+        ground,
+        fixed,
+    }
+
+    /// `TextDisplay.Align`: the line alignment of a text display.
+    enum text-alignment {
+        center,
+        left,
+        right,
+    }
+
+    /// `Display.Transformation`: translation, scale, and the left and right rotations
+    /// as `(x, y, z, w)` quaternions.
+    record display-transform {
+        translation: vec3,
+        scale: vec3,
+        left-rotation: tuple<f32, f32, f32, f32>,
+        right-rotation: tuple<f32, f32, f32, f32>,
+    }
+
+    /// `Brightness.pack(block, sky)` (`block << 4 | sky`), each `0..=15`.
+    record display-light {
+        block: u8,
+        sky: u8,
+    }
+
+    /// `ItemDisplay`'s stack and display context.
+    record display-item {
+        stack: item-stack,
+        context: item-display-context,
+    }
+
+    /// `TextDisplay`'s payload: the component, line width, background ARGB,
+    /// text opacity (signed byte, `-1` is fully opaque), and the style flags.
+    record display-text {
+        text: text,
+        line-width: s32,
+        background: s32,
+        text-opacity: s8,
+        shadow: bool,
+        see-through: bool,
+        default-background: bool,
+        alignment: text-alignment,
+    }
+
+    /// The per-kind payload of a display: its block state, item or text. The kind is
+    /// fixed for an entity: a `set-display` whose content is another kind is refused.
+    variant display-content {
+        block(block-state),
+        item(display-item),
+        text(display-text),
+    }
+
+    /// Every `Display` property. `none` leaves a property as it is in `set-display`;
+    /// `spawn-display` takes the defaults for the `none` ones, and `content` is required
+    /// there. `get-display` fills every field.
+    record display-spec {
+        content: option<display-content>,
+        transform: option<display-transform>,
+        billboard: option<billboard>,
+        brightness: option<display-light>,
+        view-range: option<f32>,
+        shadow-radius: option<f32>,
+        shadow-strength: option<f32>,
+        width: option<f32>,
+        height: option<f32>,
+        glow-color: option<s32>,
+        /// `teleport_duration`: the position interpolation, ticks `0..=59`.
+        teleport-duration: option<s32>,
+        /// `start_interpolation`: the delay before a transformation interpolates, ticks.
+        interpolation-delay: option<s32>,
+        /// `interpolation_duration`: ticks a transformation interpolates over.
+        interpolation-duration: option<s32>,
+    }
+
+    /// `world.spawn(pos, <Display>.class)` with every property set from `spec`
+    /// (`Display.defineSynchedData` defaults for the rest). `content` must be set.
+    /// None for a missing content or an unknown world.
+    spawn-display: func(%world: world-id, pos: vec3, spec: display-spec) -> option<entity-id>;
+
+    /// Set the properties `spec` names on a display (`TextDisplay#setText`,
+    /// `Display#setTransformation`, …); each one sends only its own metadata entries.
+    /// False for an unknown id, a non-display, or a `content` of another kind.
+    set-display: func(id: entity-id, spec: display-spec) -> bool;
+
+    /// Every property of a display, `content` included. None for an unknown id or a
+    /// non-display.
+    get-display: func(id: entity-id) -> option<display-spec>;
+}

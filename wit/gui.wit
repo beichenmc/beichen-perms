@@ -1,0 +1,72 @@
+package beichenmc:plugin@0.14.0;
+
+/// Chest-style GUIs backed by the server's menu machinery
+/// (`MenuKind::Gui`). Menus are owned per plugin; a plugin only touches
+/// menus it opened.
+interface gui {
+    use types.{gui-item, player-id, text};
+
+    /// Open (or replace) a `rows * 9` chest GUI for `player`. `rows` is
+    /// clamped to 1..=6; `items` fill the top grid (player inventory rows
+    /// are appended automatically). `title` is a JSON text component (max
+    /// 32 rendered characters, as vanilla labels).
+    open: func(player: player-id, title: text, rows: s32, items: list<gui-item>);
+
+    /// Replace one grid slot of an open GUI opened by this plugin.
+    set-item: func(player: player-id, item: gui-item);
+
+    /// Close the GUI when it is still the player's open menu.
+    close: func(player: player-id);
+
+    /// `player.openInventory(holderInventory)` — a free-placement
+    /// `generic_9xN` chest (`MenuKind::FreeGui`, the UHC custom start-items
+    /// editor, `CustomStartItemsEditor`). Unlike `open`, the top grid takes
+    /// ordinary item movement (shift-click, number keys, cursor drops): no
+    /// click is cancelled wholesale. The guest decides per click in its
+    /// `gui-click` handler (cancel its own action slots, allow the rest, as
+    /// `InventoryClickEvent` does). `rows` is clamped to 1..=6; `items` fill
+    /// the top grid and player inventory rows are appended as for `open`.
+    /// `set-item` and `close` apply to it like any GUI this plugin opened.
+    open-free: func(player: player-id, title: text, rows: s32, items: list<gui-item>);
+
+    /// `open-free` with vanilla slot kinds on some grid slots: an `armor` slot takes only
+    /// that equipment (one item, `Inventory`'s armour list), `offhand` takes any item in
+    /// the one slot, `locked` takes nothing (a placeholder). Unlisted slots are free, as in
+    /// `open-free`. The kinds are enforced by the click engine, shift-click included.
+    open-free-slots: func(player: player-id, title: text, rows: s32, items: list<gui-item>,
+        slots: list<gui-slot>);
+
+    /// `player.openInventory(teamInventory)` — the shared per-team holder
+    /// (`MenuKind::TeamInventory`, `TeamInventoryScen`'s `/ti` GUI). Its slots
+    /// ARE the team's stored inventory: `items` seed them, and clicks are not
+    /// intercepted (no `gui-click` is dispatched for it), so viewers move
+    /// items between their own inventory and the team's, and the plugin can
+    /// neither cancel nor inspect individual moves. `team` is a plugin-chosen
+    /// team key; `rows` is clamped to 1..=6. When the holder closes (client
+    /// ESC or `close`) its slots are written back as the team's stored
+    /// inventory (`on_menu_close` parity).
+    open-team-inventory: func(player: player-id, team: string, title: text,
+        rows: s32, items: list<gui-item>);
+
+    /// The team's stored inventory as of its last close (non-empty slots
+    /// only); empty for a team whose holder never closed. Not updated while
+    /// a holder is open.
+    team-inventory: func(team: string) -> list<gui-item>;
+
+    /// One restricted slot of a `open-free-slots` grid.
+    record gui-slot {
+        /// 0-based slot in the GUI's own grid (`rows * 9`).
+        slot: s32,
+        kind: gui-slot-kind,
+    }
+
+    /// The vanilla slot kinds a restricted grid slot can take.
+    variant gui-slot-kind {
+        /// Equipment slot "helmet" | "chestplate" | "leggings" | "boots"; one item, only that equipment.
+        armor(string),
+        /// Any single item (the offhand slot).
+        offhand,
+        /// No item may be placed or taken by a viewer (`Slot.mayPickup` false, `mayPlace` false).
+        locked,
+    }
+}

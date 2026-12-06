@@ -1,0 +1,56 @@
+package beichenmc:plugin@0.14.0;
+
+/// The plugin contract. Guests implement `on-enable`, `on-event`,
+/// `on-command`, `on-tab-complete`, `on-task` and `on-disable`; the host
+/// calls them inside fuel/epoch/memory sandboxes. Handlers are registered
+/// during `on-enable` via `events.register`; scheduler tasks fire as
+/// `on-task`. The manifest's `commands` table declares command roots (the
+/// owning plugin is offered them first).
+world plugin {
+    use commands.{command-sender};
+    use events.{event};
+
+    import events;
+    import scheduler;
+    import server;
+    import player;
+    import inventory;
+    import %world;
+    import entity;
+    import scoreboard;
+    import bossbar;
+    import gui;
+    import dialogs;
+    import commands;
+    import storage;
+    import recipes;
+    import log;
+    import clock;
+    import egress;
+    import extras;
+    import meetups;
+    import spectator;
+    import db;
+    import perms;
+    import region-jobs;
+
+    /// Called once right after instantiation (the registration window).
+    export on-enable: func();
+    /// Called once when the plugin is disabled (flush mode-owned state).
+    export on-disable: func();
+    /// Called for every dispatched event; return the (possibly mutated)
+    /// event — only the mutable fields listed in `events` are merged back.
+    export on-event: func(handler: u32, event: event) -> event;
+    /// Called for every command dispatch to this plugin's manifest
+    /// commands; return true when handled. Lines sent to
+    /// `server.send-chat(target = console)` during the call become the
+    /// command's output string.
+    export on-command: func(sender: command-sender, label: string,
+        args: list<string>) -> bool;
+    /// Tab-completion for this plugin's manifest commands.
+    export on-tab-complete: func(sender: command-sender, label: string,
+        args: list<string>) -> list<string>;
+    /// Scheduler task callback (`task` is the id from
+    /// `scheduler.run-task-later`/`run-task-timer`).
+    export on-task: func(task: u32);
+}

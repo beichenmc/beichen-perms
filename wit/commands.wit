@@ -1,0 +1,49 @@
+package beichenmc:plugin@0.14.0;
+
+/// Command dispatch vocabulary. Commands themselves are declared in the
+/// plugin manifest's `commands` (unchanged format: `commands = ["a", "b"]`
+/// or `[[command]] name = "a"`); the host routes their dispatch to
+/// `on-command`/`on-tab-complete`.
+interface commands {
+    use types.{player-id};
+
+    /// Who ran a command: a player or the server console.
+    enum sender-kind {
+        player,
+        console,
+    }
+
+    record command-sender {
+        kind: sender-kind,
+        /// Player id, none for console/RCON.
+        player: option<player-id>,
+        /// Player name, "CONSOLE" for the console.
+        name: string,
+    }
+
+    /// Hide the command at `path` from one viewer: space-separated literal names
+    /// from the root (`plugins`, `team join`). As Bukkit's `PlayerCommandSendEvent`
+    /// lets a plugin do, the node and its subtree leave that viewer's `Commands`
+    /// packet at the call, and its tab-completions are dropped. The host does not
+    /// refuse the viewer's run of a hidden path: a plugin that wants it blocked
+    /// does so in `on-command-preprocess`. An alias that redirects into the path
+    /// (`tp` → `teleport`) is hidden with it. An unknown viewer or an empty path
+    /// is a no-op. Idempotent.
+    hide-node: func(viewer: player-id, path: string);
+
+    /// Undo `hide-node` for one viewer (idempotent).
+    show-node: func(viewer: player-id, path: string);
+
+    /// `hide-node` for every path in `paths`, with one `Commands` packet for
+    /// the whole batch (a plugin that hides a long list at join pays one tree
+    /// send, not one per path). Idempotent per path.
+    hide-nodes: func(viewer: player-id, paths: list<string>);
+
+    /// Undo `hide-nodes` for one viewer, one packet for the batch (idempotent).
+    show-nodes: func(viewer: player-id, paths: list<string>);
+
+    /// Literal names of the command roots the server knows (the first word of
+    /// every command, aliases included). A plugin that hides everything except
+    /// an allow-list needs the full set to hide the rest.
+    root-names: func() -> list<string>;
+}

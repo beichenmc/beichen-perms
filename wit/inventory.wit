@@ -1,0 +1,140 @@
+package beichenmc:plugin@0.14.0;
+
+/// Inventory and gear calls — the 46-slot container-0 wire order
+/// (result 0, grid 1-4, armor 5-8, main 9-35, hotbar 36-44, offhand 45).
+interface inventory {
+    use types.{item-stack, player-id, text};
+
+    /// `inventory.addItem` — overflow must drop at the player's feet.
+    add-item: func(player: player-id, stack: item-stack);
+
+    /// `inv.setHelmet/Chestplate/Leggings/Boots` — `slot` is
+    /// "helmet" | "chestplate" | "leggings" | "boots".
+    equip-armor: func(player: player-id, slot: string, stack: item-stack);
+
+    /// `inventory.getContents()` snapshot — contents + armor + offhand in
+    /// wire-slot order.
+    get-contents: func(player: player-id) -> list<item-stack>;
+
+    /// Overwrite all 46 slots from a snapshot; a zero-length stack (air)
+    /// clears the slot, so the snapshot's indices line up.
+    set-contents: func(player: player-id, stacks: list<item-stack>);
+
+    /// `inventory.getItem(slot)` — single slot read.
+    get-item: func(player: player-id, slot: u32) -> option<item-stack>;
+
+    /// `inventory.setItem(slot, stack)` — none clears the slot.
+    set-item: func(player: player-id, slot: u32, stack: option<item-stack>);
+
+    /// `Inventory.removeItem(ItemStack)` for an exact count — removes up to
+    /// `count` items named `item`, stopping at the first short stack;
+    /// returns the number actually removed.
+    remove-item-count: func(player: player-id, item: string, count: s32) -> s32;
+
+    /// `inventory.setHeldItemSlot` — force the client's selected hotbar slot.
+    set-held-item-slot: func(player: player-id, slot: s32);
+
+    /// `inventory.remove(Material)` — drop every stack whose registry item
+    /// name matches one of `names`; returns the removed stack count.
+    remove-items: func(player: player-id, names: list<string>) -> u32;
+
+    /// Remove stacks carrying `custom_data[key] == id` (PDC parity —
+    /// `ClassItems.hasItemId`); returns the removed count.
+    remove-items-with-id: func(player: player-id, key: string, id: string) -> u32;
+
+    /// Strip `enchantments`/`stored_enchantments` entries named in
+    /// `enchants` from every stack (an emptied enchanted book becomes a
+    /// plain book); returns the number of stacks touched.
+    strip-enchants: func(player: player-id, enchants: list<string>) -> u32;
+
+    /// `ItemStack.addUnsafeEnchantment(enchant, level + 1)` on the stack in the
+    /// flat wire `slot` (0..46, the `get-item` numbering), as
+    /// `ScenUpgradesScen.upgradeOneRandomEnchant` does (`ItemStack.java`). Returns
+    /// the new level. Zero, with nothing written, when the slot is empty, out of
+    /// range or the enchantment does not apply to the stack.
+    add-enchant-level: func(player: player-id, slot: u32, enchant: string) -> s32;
+
+    // --- item construction helpers (Bukkit `ItemMeta` / PDC) -------------
+    //
+    // A stack is opaque wire bytes, so the plugin's custom items
+    // (`api/items`, golden heads, super/hyper golden apples) need to *build*
+    // one: these take an `item-stack`, patch a component, and return the new
+    // bytes. Passing an empty `stack` starts from a fresh `item`.
+
+    /// Build a stack from an item id plus a count
+    /// (`new ItemStack(Material, count)`). None when the id is unknown.
+    make-item: func(item: string, count: s32) -> option<item-stack>;
+
+    /// `ItemMeta#setDisplayName` — writes the `custom_name` component
+    /// (JSON text, `types.text`). Empty `stack` = start from `item` at 1.
+    set-item-name: func(stack: item-stack, name: text) -> item-stack;
+
+    /// Registry name of a stack's item (`minecraft:wooden_axe`), read from its `item-stack`
+    /// bytes. None for an empty stack. Event payloads carry the held stack in these bytes.
+    item-name: func(stack: item-stack) -> option<string>;
+
+    /// `ItemMeta#lore` — writes the `lore` component.
+    set-item-lore: func(stack: item-stack, lines: list<text>) -> item-stack;
+
+    /// `PersistentDataContainer#set(key, STRING, value)` — the
+    /// `custom_data` component's `key` entry. This is the plugin's custom-item
+    /// identity (`ClassItems.hasItemId`) and its ability routing.
+    set-item-pdc: func(stack: item-stack, key: string, value: string) -> item-stack;
+
+    /// `PersistentDataContainer#get(key, STRING)` — the `custom_data` entry,
+    /// none when absent or not a string.
+    get-item-pdc: func(stack: item-stack, key: string) -> option<string>;
+
+    /// `SkullMeta#setPlayerProfile` — the `profile` component's skin. Golden
+    /// heads are `PLAYER_HEAD`s carrying the victim's skin, so a plain
+    /// `setblock`-style state string cannot express them.
+    /// `skin-owner` is the profile name whose skin to use.
+    set-item-skull-owner: func(stack: item-stack, skin-owner: string) -> item-stack;
+
+    /// `ItemMeta#setFood(FoodComponent)` + `setConsumable` — the `food` and
+    /// `consumable` components, which is what makes a golden head edible.
+    /// `nutrition` and `saturation` are the `food` fields;
+    /// `eat-seconds` builds a `consumable` with `consume_seconds` and no
+    /// effects (the plugin's heads heal via a `ConsumeEffect` it applies
+    /// itself on `player-item-consume`).
+    set-item-edible: func(stack: item-stack, nutrition: s32, saturation: f32, eat-seconds: f32) -> item-stack;
+
+    /// `Player.getInventory().getItemInMainHand()` (Paper) —
+    /// `LivingEntity.getMainHandItem` (`LivingEntity.java:2205-2207`) reading
+    /// the selected hotbar slot (`Inventory.getSelectedSlot`,
+    /// `Inventory.java:69`), the slot `set-held-item-slot` writes. None for an
+    /// empty hand or an unknown player. Read-only.
+    held-item: func(player: player-id) -> option<item-stack>;
+
+    /// The 46-slot inventory is `get-contents`; the 27-slot ender chest (`EnderItems`, the
+    /// `PlayerEnderChestContainer`) reads and writes through these. Air is a zero-length stack.
+    ender-chest: func(player: player-id) -> list<item-stack>;
+
+    /// Overwrite the 27 ender-chest slots; a zero-length stack clears its slot.
+    set-ender-chest: func(player: player-id, stacks: list<item-stack>);
+
+    /// `Inventory.add` (or `ContainerHelper.add` for the ender chest, `ender` true) with the
+    /// overflow returned instead of dropped: none when the whole stack fit. Marks the slots dirty.
+    add-item-leftover: func(player: player-id, stack: item-stack, ender: bool) -> option<item-stack>;
+
+    /// `<world>/players/data/<uuid>.dat` as the offline player's storage: the 41-slot
+    /// inventory (container, armour, offhand in `get-contents` wire order: 0..35 container
+    /// slots hotbar first, 36..39 armour feet→head, 40 offhand) or the 27-slot ender chest.
+    /// Empty when the uuid is not a valid UUID.
+    offline-storage: func(uuid: string, ender: bool) -> list<item-stack>;
+
+    /// Overwrite the offline player's storage (same layout as `offline-storage`). False,
+    /// changing nothing, when the uuid is online (use the live calls) or unparseable.
+    set-offline-storage: func(uuid: string, ender: bool, stacks: list<item-stack>) -> bool;
+
+    /// `add` over the offline player's storage (container slots only for the inventory, as
+    /// vanilla `add`; all 27 for the ender chest). Returns the overflow, `none` when it fit.
+    /// Returns `some(stack)` unchanged when the uuid is online or unparseable.
+    add-offline-storage: func(uuid: string, ender: bool, stack: item-stack) -> option<item-stack>;
+
+    /// Registry id of a stack (`minecraft:stone`), empty for air.
+    item-id: func(stack: item-stack) -> string;
+
+    /// Count of a stack, 0 for air.
+    item-count: func(stack: item-stack) -> s32;
+}

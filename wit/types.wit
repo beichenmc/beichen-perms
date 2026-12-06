@@ -1,0 +1,467 @@
+package beichenmc:plugin@0.14.0;
+
+/// Shared vocabulary: identity types, the `GameHost`/`MeetupsHost` record
+/// shapes and the enums both sides speak. No WIT resources anywhere —
+/// everything is a plain id, record or enum so a guest call is a flat copy.
+interface types {
+    /// Hyphenated player UUID ("550e8400-e29b-41d4-a716-446655440000").
+    /// The console source is `command-sender.kind = console`, never a uuid.
+    type player-id = string;
+    /// Network entity id (`Entity.getId()`); players carry one too
+    /// (`player-info.eid`).
+    type entity-id = s32;
+    /// Dimension id, e.g. "minecraft:overworld".
+    type world-id = string;
+    /// JSON text component (serialized Minecraft text component).
+    type text = string;
+    /// Block state in the `name[key=value,…]` form parsed by
+    /// `host_api::parse_block_state_str`, e.g.
+    /// "minecraft:oak_stairs[facing=east,half=bottom]".
+    type block-state = string;
+    /// `mc_protocol` `Encode`/`Decode` bytes of one `ItemStack`
+    /// (`crates/protocol/src/item.rs`). **Empty/air convention: a
+    /// zero-length list is the empty stack (count 0 / air)** — `Decode`
+    /// rejects `count <= 0`, so the host and guest map the zero-length
+    /// list to/from `ItemStack { item: AIR, count: 0 }` (empty slot)
+    /// without calling `Decode`. Applies to every `item-stack` use:
+    /// `inventory.get-contents`/`set-contents` (empty slots must round-trip
+    /// with their index), `world.set-chest-contents`, `gui-item.stack`
+    /// (`gui.set-item` with a zero-length stack clears the slot), and
+    /// `inventory-click` `current`/`cursor`.
+    type item-stack = list<u8>;
+
+    record vec3 {
+        x: f64,
+        y: f64,
+        z: f64,
+    }
+
+    record block-pos {
+        x: s32,
+        y: s32,
+        z: s32,
+    }
+
+    record location {
+        %world: world-id,
+        pos: vec3,
+        yaw: f32,
+        pitch: f32,
+    }
+
+    /// Handler priority — dispatch order is lowest → low → (compiled mode
+    /// hook) → normal → high → highest → monitor.
+    enum priority {
+        lowest,
+        low,
+        normal,
+        high,
+        highest,
+        monitor,
+    }
+
+    /// Vanilla `GameType` ordinals (`GameHost::GameMode`).
+    enum game-mode {
+        survival,
+        creative,
+        adventure,
+        spectator,
+    }
+
+    /// Who a chat/message send targets. `console` is the server console
+    /// (`ChatScope::Player(Uuid::nil)` today); inside `on-command` dispatch
+    /// those lines are captured as the command's output string.
+    variant chat-target {
+        all,
+        player(player-id),
+        console,
+    }
+
+    /// A potion effect application request (`PotionEffect` constructor args,
+    /// `GameHost::EffectSpec`).
+    record effect-spec {
+        /// `minecraft:mob_effect` entry name ("strength", "night_vision", …).
+        effect: string,
+        /// Ticks; -1 = infinite (`PotionEffect.INFINITE_DURATION`).
+        duration-ticks: s32,
+        amplifier: s32,
+        ambient: bool,
+        show-particles: bool,
+        /// `PotionEffect.hasIcon()` — the HUD icon, independent of
+        /// `show-particles` (`MobEffectInstance`'s third flag). Vanilla's
+        /// `showIcon` is true for a normal `/effect give` and false for the
+        /// ominous bottle's bad omen.
+        show-icon: bool,
+    }
+
+    /// Title times (`Title.Times`, `GameHost::TitleSpec`).
+    record title-spec {
+        title: text,
+        subtitle: text,
+        fade-in-ticks: s32,
+        stay-ticks: s32,
+        fade-out-ticks: s32,
+    }
+
+    /// The five vanilla firework explosion shapes.
+    enum firework-shape { small-ball, large-ball, star, creeper, burst }
+
+    /// A rocket with one custom firework explosion.
+    record firework-spec {
+        shape: firework-shape,
+        /// Primary and fade colors, as packed RGB ints. An empty fade list means no fade.
+        colors: list<s32>,
+        fade-colors: list<s32>,
+        trail: bool,
+        flicker: bool,
+        /// Flight duration in the rocket's item component.
+        flight-duration: u8,
+        /// Ticks until detonation (at least one); a collision may detonate it earlier.
+        lifetime-ticks: u16,
+    }
+
+    /// Item-spawn / entity-spawn requests for scenario world mutations
+    /// (`GameHost::SpawnKind` — the "spawnable" things the Java mode
+    /// creates). Multi-field payloads keep their Rust field order as
+    /// tuples.
+    variant spawn-kind {
+        /// `ExplosiveMinecart` (aerobombs) at a position.
+        tnt-minecart(vec3),
+        /// ArmorStand hologram: invisible, small, marker, no-gravity, named.
+        hologram(tuple<vec3, text>),
+        /// Splash potion entity — `potion` is the `minecraft:potion` type name.
+        splash-potion(tuple<vec3, string>),
+        /// Falling block (`dropItem=false`) — armageddon block rain.
+        falling-block(tuple<vec3, string>),
+        /// Projectile shot in a direction — `kind`, `pos`, `velocity`.
+        projectile(tuple<string, vec3, vec3>),
+        /// `world.createExplosion(power, setFire, breakBlocks)`.
+        explosion(tuple<vec3, f32, bool, bool>),
+        /// Dropped item entity at a position (`dropItemNaturally`).
+        dropped-item(tuple<vec3, item-stack>),
+        /// Server-side jigsaw placement at a block position — `id`, `pos`.
+        structure(tuple<string, block-pos>),
+        /// `world.spawn(location, <mob class>)` — `name` is the entity type
+        /// name, `world` names the target world (none = the main world).
+        mob(tuple<string, vec3, option<world-id>>),
+        /// XP orb with an explicit value.
+        xp-orb(tuple<vec3, s32>),
+        /// Falling block that breaks when it lands: no placement and no item
+        /// (`FallingBlock.setCancelDrop`, `FallingBlockEntity.java:268-276`).
+        /// `falling-block` keeps placing its block.
+        falling-block-no-drop(tuple<vec3, string>),
+    }
+
+    /// World border state (`GameHost::BorderSpec`).
+    record border-spec {
+        center-x: f64,
+        center-z: f64,
+        /// Current diameter in blocks.
+        size: f64,
+        /// Damage per second per block outside.
+        damage-amount: f64,
+        /// Safe-zone buffer in blocks (0 = damage starts at the wall).
+        damage-buffer: f64,
+        warning-distance: s32,
+        /// Warning time in ticks.
+        warning-time-ticks: s32,
+    }
+
+    /// One block replacement inside a `world.fill` batch (`GameHost::FillOp`);
+    /// the host applies these without physics.
+    record fill-op {
+        pos: block-pos,
+        state: block-state,
+    }
+
+    /// Axis-aligned region (`GameHost::BoundingBox`).
+    record bounding-box {
+        min: vec3,
+        max: vec3,
+    }
+
+    /// `registerNewTeam` + prefix/suffix/color/friendly-fire
+    /// (`GameHost::TeamOp::Upsert`).
+    record team-upsert {
+        name: string,
+        /// `§<legacy>[<LABEL>] ` prefix (legacy color code included).
+        prefix: string,
+        /// Named color (`NamedTextColor` name) for the tablist row color.
+        color: string,
+        /// `allowFriendlyFire`.
+        friendly-fire: bool,
+    }
+
+    /// `team.removeEntry`/`addEntry` by profile name.
+    record team-member {
+        team: string,
+        entry: string,
+    }
+
+    /// Scoreboard-team mutation batch (`GameHost::TeamOp`).
+    variant team-op {
+        upsert(team-upsert),
+        add-member(team-member),
+        remove-member(team-member),
+        /// Remove every entry of a managed team (or the team entirely).
+        clear(string),
+    }
+
+    /// Sidebar page — title + up to 15 lines (`GameHost::SidebarSpec`).
+    record sidebar-spec {
+        /// Objective name (e.g. "meetups_side" on the main scoreboard).
+        objective: string,
+        title: text,
+        /// Lines top→bottom.
+        lines: list<text>,
+    }
+
+    /// Tab-list header and footer (`GameHost::TabListSpec`), already
+    /// placeholder-substituted and parsed.
+    record tab-list-spec {
+        header: text,
+        footer: text,
+    }
+
+    /// Which health objectives are shown (`GameHost::HealthDisplaySpec`).
+    ///
+    /// `R-NEW-health`: `below-objective` / `tab-objective` name the two
+    /// objectives (`hp_belowname` / `hp` for the UHC board), `tab-render` picks
+    /// the tab column's render type and `red-tab-number` asks for the
+    /// `PLAYER_LIST_HEALTH_FORMAT` styled number. An empty name keeps the host's
+    /// own default (`health_below` / `health_tab`), so a guest that only flips
+    /// the two flags sends the host defaults.
+    record health-display-spec {
+        below-name: bool,
+        tab: bool,
+        /// Objective shown below the name; empty = the host's default
+        /// (`health_below`, integer render).
+        below-objective: string,
+        /// Objective shown on the player list; empty = the host's default
+        /// (`health_tab`, hearts render).
+        tab-objective: string,
+        /// Below-name render type: false = hearts (`UhcGame` renders
+        /// `hp_belowname` as hearts), true = integer. Ignored while
+        /// `below-objective` is empty (the host default is integer).
+        below-numbers: bool,
+        /// Tab column render type: false = hearts (`HEALTH_BAR`), true =
+        /// integer (`NUMBERS`).
+        numbers: bool,
+        /// `NumberFormat.styled(Style.style(RED))` on the tab objective
+        /// (`UhcGame.PLAYER_LIST_HEALTH_FORMAT`, `UhcGame.java:214-215`).
+        red-tab-number: bool,
+    }
+
+    /// A GUI grid item: a slot and the stack to show in it (the
+    /// `MeetupsHost::open_gui` `(slot, ItemStack)` pair).
+    record gui-item {
+        /// 0-based slot in the GUI's own grid (`rows * 9`); player-inventory
+        /// rows below the grid are not addressable.
+        slot: s32,
+        /// Encoded `ItemStack` (zero-length = empty slot/air, per the
+        /// `item-stack` convention); name/lore live in the stack's
+        /// components.
+        stack: item-stack,
+    }
+
+    /// Live player snapshot (`GameHost::PlayerSnapshot`) — what a mode reads
+    /// off `Player` per tick.
+    record player-snapshot {
+        player: player-id,
+        /// Profile name — scoreboard team entries, kill feed, stats keys.
+        name: string,
+        game-mode: game-mode,
+        /// Feet position.
+        pos: vec3,
+        health: f32,
+        /// Absorption hearts.
+        absorption: f32,
+        max-health: f32,
+        food-level: s32,
+        /// Currently selected hotbar index (0..9).
+        held-slot: s32,
+        /// Main-hand stack — class-ability routing reads `custom_data` ids
+        /// and enchant levels off it.
+        main-hand: option<item-stack>,
+        ping-ms: s64,
+        team: option<string>,
+        /// `player.isInWater()`.
+        in-water: bool,
+        /// Whether the player is currently in a duel.
+        in-duel: bool,
+        /// Host-permission holder ("meetups.host").
+        has-host-permission: bool,
+        /// "meetups.staff" (afk-kick exempt, staff chat).
+        is-staff: bool,
+    }
+
+    /// 0.2 `player-info`, kept for `server.get-player-info` (name-or-uuid
+    /// lookup, entity-id resolution). `player.online-players` returns the
+    /// richer `player-snapshot` instead.
+    record player-info {
+        uuid: string,
+        name: string,
+        /// Network entity id (`Entity.getId()`) — pass it to
+        /// `entity.mount`/`entity.set-pose` to address this player.
+        eid: entity-id,
+        ping-ms: u32,
+        /// e.g. "survival", "creative", "spectator".
+        game-mode: string,
+        %world: world-id,
+        x: f64,
+        y: f64,
+        z: f64,
+        op: bool,
+    }
+
+    /// Bukkit `Difficulty` (`World.setDifficulty`). The server carries one
+    /// difficulty (`config.difficulty`), so the value is server-wide.
+    enum difficulty {
+        peaceful,
+        easy,
+        normal,
+        hard,
+    }
+
+    /// Weather of one level: the `WeatherData` fields
+    /// (`clear_weather_time`, `rain_time`, `thunder_time`, `raining`,
+    /// `thundering`), read as `World.hasStorm`/`isThundering` and the
+    /// weather durations.
+    record weather-state {
+        storm: bool,
+        thundering: bool,
+        /// Ticks of clear weather left (`WeatherData.clear_weather_time`).
+        clear-duration: s32,
+        /// Ticks of rain left (`World.getWeatherDuration`).
+        rain-duration: s32,
+        /// Ticks of thunder left (`World.getThunderDuration`).
+        thunder-duration: s32,
+    }
+
+    /// A loaded level (`Bukkit.getWorlds()` entry).
+    record world-info {
+        /// Dimension id, e.g. "minecraft:overworld".
+        id: world-id,
+        /// Bukkit folder-style name: "world" for the overworld,
+        /// "world_nether" / "world_the_end", otherwise `namespace_path`
+        /// ("uhcmundo_lobby").
+        name: string,
+        /// Vanilla dimension type id ("minecraft:overworld",
+        /// "minecraft:the_end", …).
+        dimension-type: string,
+    }
+
+    /// Player flight state (`Player.getAllowFlight`/`isFlying`/`getFlySpeed`).
+    record flight {
+        allow: bool,
+        flying: bool,
+        /// Bukkit fly speed in [-1, 1] (default 0.1; vanilla's 0.05 is half).
+        fly-speed: f32,
+    }
+
+    /// Bukkit `AttributeModifier.Operation`.
+    enum attribute-operation {
+        /// `ADD_NUMBER` — `add_value`.
+        add-value,
+        /// `ADD_SCALAR` — `add_multiplied_base`.
+        add-multiplied-base,
+        /// `MULTIPLY_SCALAR_1` — `add_multiplied_total`.
+        add-multiplied-total,
+    }
+
+    /// An attribute modifier to add (`AttributeModifier(id, amount, operation)`).
+    record attribute-modifier {
+        /// Modifier id, a namespaced identifier ("beichen:custom_bonus").
+        id: string,
+        amount: f64,
+        operation: attribute-operation,
+    }
+
+    /// Typed payload of a particle (`ParticleOptions.data`). The registry name
+    /// of the particle travels beside it (`minecraft:dust`, `minecraft:item`,
+    /// …); the host refuses a payload whose kind is not the codec of that
+    /// particle (`ParticleData` in `mc_protocol::metadata`). Colours are RGB
+    /// (`dust`) or ARGB (`color`) as the protocol writes them.
+    variant particle-data {
+        /// Particles with no payload (`minecraft:flame`, `minecraft:smoke`, …).
+        none,
+        /// `dust`: RGB colour and scale.
+        dust(tuple<u32, f32>),
+        /// `dust_color_transition`: from-colour, to-colour and scale.
+        dust-transition(tuple<u32, u32, f32>),
+        /// `entity_effect`, `tinted_leaves`, `flash`: one ARGB colour.
+        color(u32),
+        /// `effect`, `instant_effect`: colour and power.
+        spell(tuple<u32, f32>),
+        /// `dragon_breath`: power.
+        power(f32),
+        /// `block`, `block_marker`, `falling_dust`, `dust_pillar`, `block_crumble`.
+        block-state(block-state),
+        /// `item`: the stack the particle shows (zero-length = refused).
+        item(item-stack),
+    }
+
+    /// `SoundSource` (`net/minecraft/sounds/SoundSource.java`): the mixer
+    /// category a sound plays in. Declared in vanilla order; the ordinal is
+    /// the wire `source` VarInt of `ClientboundSoundPacket`.
+    enum sound-source {
+        master,
+        music,
+        records,
+        weather,
+        blocks,
+        hostile,
+        neutral,
+        players,
+        ambient,
+        voice,
+        ui,
+    }
+
+    /// `ClientInformation.chatVisibility` (`ChatVisiblity`, ordinal order).
+    enum chat-visibility {
+        full,
+        system,
+        hidden,
+    }
+
+    /// `ClientInformation.mainHand` (`HumanoidArm`, ordinal order).
+    enum main-hand {
+        left,
+        right,
+    }
+
+    /// `ClientInformation.particleStatus` (`ParticleStatus`, ordinal order).
+    enum particle-status {
+        all,
+        decreased,
+        minimal,
+    }
+
+    /// The options the client declared in its `ClientInformation` packet
+    /// (`net/minecraft/server/network/ClientInformation`, the fields Paper's
+    /// `Player#getClientOption` exposes). `view-distance` is the raw value
+    /// the client declared; the effective view distance the server uses is
+    /// clamped to the server's.
+    record client-options {
+        locale: string,
+        view-distance: s32,
+        chat-visibility: chat-visibility,
+        chat-colors: bool,
+        /// The raw `modelCustomisation` bitmask (skin parts).
+        skin-parts: u8,
+        main-hand: main-hand,
+        text-filtering: bool,
+        allow-listings: bool,
+        particle-status: particle-status,
+    }
+
+    /// The address the client typed to reach the server: the handshake's
+    /// `hostName` and `port` (`ClientIntentionPacket`), before any proxy
+    /// rewrites. Paper's `AsyncPlayerPreLoginEvent#getHostname` reads the
+    /// same string.
+    record connect-host {
+        host: string,
+        port: u16,
+    }
+}

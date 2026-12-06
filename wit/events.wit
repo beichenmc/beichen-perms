@@ -1,0 +1,1279 @@
+package beichenmc:plugin@0.14.0;
+
+/// Every event the host can dispatch, 1:1 with the `GameMode` hooks in
+/// `crates/server/src/gameplay/mod.rs`. Each record carries the hook's
+/// inputs (read-only) plus exactly the outputs the hook can honor
+/// (mutable) and `cancelled: bool` when cancellable.
+interface events {
+    use types.{block-pos, block-state, effect-spec, entity-id, game-mode, gui-item, item-stack, player-id, priority, text, vec3, world-id};
+    use region-jobs.{job-kind};
+
+    /// Minimal player-scoped event payload (`on_join`/`on_quit`).
+    record player-join-event {
+        player: player-id,
+    }
+
+    record player-quit-event {
+        player: player-id,
+    }
+
+    /// `on_chat` (the hook signature becomes `message: &mut String`) —
+    /// plain/legacy chat text, pre-broadcast. Mutating `message` rewrites
+    /// the broadcast (the host re-broadcasts it as unsigned system chat).
+    record async-chat-event {
+        player: player-id,
+        message: string,
+        cancelled: bool,
+    }
+
+    /// NEW hook `on_command_preprocess(server, player, name, args) -> bool`
+    /// (true = cancel), called at the site that today dispatches
+    /// `command-preprocess`. `player` is None for console/RCON.
+    record player-command-preprocess-event {
+        player: option<player-id>,
+        /// Command name without the leading `/`.
+        name: string,
+        args: list<string>,
+        cancelled: bool,
+    }
+
+    /// Who (or what) took the damage — the `on_damage_ctx` victim is always
+    /// a player, the `on_entity_damage` victim may be any entity.
+    variant entity-ref {
+        player(player-id),
+        entity(entity-id),
+    }
+
+    /// `on_damage_ctx` + `on_entity_damage` (the optional `damager` covers
+    /// `EntityDamageByEntityEvent`). `entity-type` is the victim's registry
+    /// name ("minecraft:player" on the player path); `direct` is
+    /// `source.getDirectEntity()` (the projectile that landed), filled on
+    /// the non-player path only.
+    record entity-damage-event {
+        victim: entity-ref,
+        entity-type: string,
+        /// Resolved attacker (a projectile's owner), when another entity
+        /// caused the damage.
+        damager: option<entity-ref>,
+        direct: option<entity-id>,
+        /// Damage-type registry name ("minecraft:player_attack", …).
+        cause: string,
+        amount: f32,
+        cancelled: bool,
+    }
+
+    /// `on_death_ctx` — `keep-drops` false ⇔ `DeathOutcome.suppress_drops`,
+    /// `show-death-message` false ⇔ `suppress_message`. `drops` is the
+    /// read-only pre-scatter drop list.
+    record player-death-event {
+        player: player-id,
+        killer: option<player-id>,
+        /// Damage-type registry name.
+        cause: string,
+        /// Feet position where the player died.
+        pos: vec3,
+        drops: list<item-stack>,
+        keep-drops: bool,
+        show-death-message: bool,
+        /// The plain text of the vanilla `PlayerDeathEvent` death message
+        /// (`PlayerDeathEvent.getDeathMessage()`, as
+        /// `ReplayMarkerListener.plainDeathMessage` reads it). none when the
+        /// vanilla message is absent (`null` in the event). Read-only.
+        death-message: option<string>,
+        /// The same vanilla message as a client-localizable JSON component. Read-only.
+        death-message-component: option<text>,
+    }
+
+    /// `EntityDeathEvent` for a NON-player entity — the mob death path
+    /// (`mobs/mod.rs::die`) before the drops spawn. `drops` and
+    /// `dropped-experience` are the mutable halves (`EventKind::EntityDeath`
+    /// / `MobDeath` in the compiled hooks); `killer` is the credited player.
+    record entity-death-event {
+        /// The dead entity's network id (`Entity.getId()`).
+        victim: entity-id,
+        entity-type: string,
+        killer: option<player-id>,
+        /// Damage-type registry name that killed it.
+        cause: string,
+        /// Feet position where it died.
+        pos: vec3,
+        /// Experience the death drops — mutable. The award is rolled after this event, so the host
+        /// sends -1 ("the server's own roll"); set 0 to drop no experience
+        /// (`EntityDeathEvent.setDroppedExp(0)`). Any other value keeps the server's roll.
+        dropped-experience: s32,
+        /// The pre-scatter drop list — mutable (a guest may replace it).
+        drops: list<item-stack>,
+    }
+
+    /// The Bukkit `SpawnReason` a creature birth reports
+    /// (`CreatureSpawnEvent.SpawnReason`). Only the reasons the server
+    /// actually distinguishes are named; anything else maps to `other`.
+    enum spawn-reason {
+        natural,
+        spawner,
+        spawner-egg,
+        chunk-generation,
+        breeding,
+        structure,
+        patrol,
+        raid,
+        reinforcement,
+        command,
+        /// `EntitySpawnReason.EVENT` / a scenario trap spawn.
+        scripted,
+        other,
+    }
+
+    /// `CreatureSpawnEvent` — a creature about to be added to the world.
+    /// `cancelled` true refuses the spawn (`EventKind::CreatureSpawn`).
+    /// `world` is the level the creature is born into (the dimension id),
+    /// the field the lobby's spawn veto keys on
+    /// (`LobbyWorldService.onCreatureSpawn`, `LobbyWorldService.java:1396-1423`).
+    record creature-spawn-event {
+        %world: world-id,
+        entity-type: string,
+        reason: spawn-reason,
+        pos: vec3,
+        cancelled: bool,
+    }
+
+    /// `LootGenerateEvent` — the items a loot-table roll produced, before
+    /// they spawn. Fired from the entity-death drop path and from
+    /// `drop_block_resources` (`EventKind::Loot`). `drops` is mutable in
+    /// place; `loot-table` names the table.
+    record loot-generate-event {
+        /// The loot table id that produced `drops`.
+        loot-table: string,
+        /// The credited killer, when the roll came from a mob death.
+        killer: option<player-id>,
+        /// The killer's held stack (looting level, `match_tool` predicates).
+        tool: option<item-stack>,
+        /// True when the kill was a lightning bolt (charged-creeper drops).
+        killed-by-lightning: bool,
+        /// The killed entity was a baby (`Ageable.isBaby()` of the dying
+        /// entity, read at the death; `AgeableMob.isBaby`,
+        /// `net/minecraft/world/entity/AgeableMob.java:249-251`). False when
+        /// the roll was not a mob death. Read by the baby-goat horn rule
+        /// (`ExtraDropsModifier.addGoatDrops`,
+        /// `game/loot/modifiers/ExtraDropsModifier.java:131-134`).
+        victim-is-baby: bool,
+        /// The generated stacks — mutable; return an empty list to drop all.
+        drops: list<item-stack>,
+    }
+
+    /// Dialog button click (`ServerboundCustomClickActionPacket` →
+    /// `ServerCommonPacketListenerImpl.handleCustomClickAction`): `action-id`
+    /// is the `customClick` identifier the shown dialog carried, `slot` the
+    /// clicked button's index in the action grid (-1 when the dialog carried
+    /// no actions), and `inputs` the dialog inputs the client merged into the
+    /// click as `(key, value)` string pairs.
+    record dialog-response-event {
+        player: player-id,
+        action-id: string,
+        slot: s32,
+        inputs: list<tuple<string, string>>,
+    }
+
+    /// The client's `ServerboundResourcePackPacket` status for a play-state pack
+    /// (`ServerCommonPacketListenerImpl.handleResourcePackResponse`, `:105-112`), fired
+    /// before the decline check, so a plugin sees a refused required pack too. `id` is
+    /// the pack UUID the push carried.
+    record resource-pack-status-event {
+        player: player-id,
+        id: string,
+        status: resource-pack-status,
+    }
+
+    /// `ServerboundResourcePackPacket.Action`, in vanilla's enum order
+    /// (`common/ServerboundResourcePackPacket.java:32-40`).
+    enum resource-pack-status {
+        successfully-loaded,
+        declined,
+        failed-download,
+        accepted,
+        downloaded,
+        invalid-url,
+        failed-reload,
+        discarded,
+    }
+
+    /// A client's `ServerboundCustomPayloadPacket` on a channel a guest registered with
+    /// `register-incoming-channel` (play state, `ServerGamePacketListenerImpl.handleCustomPayload`).
+    /// `data` is the packet's bytes after the channel, at most 32767 bytes (the decoder's
+    /// cap, `ServerboundCustomPayloadPacket.java:14-16`). Only guests that registered
+    /// `channel` receive it, and no record is built when none did.
+    record plugin-message-event {
+        player: player-id,
+        channel: string,
+        data: list<u8>,
+    }
+
+    /// `RegionJobFinished`: a `region-jobs` job ended, either because all its writes ran or
+    /// because it was cancelled. `changed` counts the cells it wrote (for `copy` and `cut`, the
+    /// cells it read into the clipboard). Observe-only; dispatched only while a guest listens.
+    record region-job-finished-event {
+        job-id: u64,
+        owner: player-id,
+        kind: job-kind,
+        changed: u64,
+        cancelled: bool,
+    }
+
+    /// `on_block_break`.
+    record block-break-event {
+        player: player-id,
+        pos: block-pos,
+        state: block-state,
+        cancelled: bool,
+    }
+
+    /// `on_block_place`.
+    record block-place-event {
+        player: player-id,
+        pos: block-pos,
+        state: block-state,
+        cancelled: bool,
+    }
+
+    /// `PlayerInteractEvent.Action` — the four vanilla arms.
+    enum interact-action {
+        /// `LEFT_CLICK_BLOCK` — an attack swing on a block.
+        left-click-block,
+        /// `RIGHT_CLICK_BLOCK` — `on_block_interact`.
+        right-click-block,
+        /// `LEFT_CLICK_AIR`.
+        left-click-air,
+        /// `RIGHT_CLICK_AIR` — `on_item_use`.
+        right-click-air,
+        /// `PHYSICAL` — a pressure plate / tripwire / farmland step
+        /// (`PlayerInteractEvent` with a null hand).
+        physical,
+    }
+
+    /// `BlockFace` — the clicked face of a block (`Direction` ids).
+    enum block-face {
+        down,
+        up,
+        north,
+        south,
+        west,
+        east,
+    }
+
+    /// `InteractionHand`.
+    enum hand {
+        main-hand,
+        off-hand,
+    }
+
+    /// `PlayerInteractEvent` — the full fidelity the plugin's block
+    /// interaction listeners need. `pos`/`face` are set for the block arms
+    /// (`left-click-block`/`right-click-block`/`physical`), `item` is the
+    /// held stack as the event reports it, and `hand` is none for the
+    /// `physical` arm (vanilla passes a null hand there).
+    record player-interact-event {
+        player: player-id,
+        action: interact-action,
+        pos: option<block-pos>,
+        /// The clicked face; none for the air arms.
+        %face: option<block-face>,
+        item: option<item-stack>,
+        hand: option<hand>,
+        cancelled: bool,
+    }
+
+    /// `on_swing` (`ServerboundSwingPacket` arm swing) — `item` is the
+    /// main-hand stack.
+    record player-animation-event {
+        player: player-id,
+        item: item-stack,
+    }
+
+    /// `on_item_consume` / `on_item_consume_stack`.
+    record player-item-consume-event {
+        player: player-id,
+        /// `ItemStack.item` registry name.
+        item-name: string,
+        item: item-stack,
+        cancelled: bool,
+    }
+
+    /// `on_teleport_allowed` — pearl/chorus teleports (never `/tp`).
+    record player-teleport-event {
+        player: player-id,
+        to: vec3,
+        cancelled: bool,
+    }
+
+    /// `on_move_allowed`.
+    record player-move-event {
+        player: player-id,
+        to: vec3,
+        cancelled: bool,
+    }
+
+    /// Which portal a traveller entered: `PlayerPortalEvent.getCause` and
+    /// `EntityPortalEvent.getPortalType` (`NETHER_PORTAL` / `END_PORTAL`, and the
+    /// end gateway, which Bukkit reports as a teleport, not a portal event).
+    enum portal-kind {
+        nether,
+        end,
+        end-gateway,
+    }
+
+    /// `on_portal`. `portal` is the portal the player entered (additive field).
+    record player-portal-event {
+        player: player-id,
+        portal: portal-kind,
+        cancelled: bool,
+    }
+
+    /// `EntityPortalEvent` — a non-player entity (a mob or an item) is about to
+    /// use a portal. `cancelled` keeps it in its dimension.
+    record entity-portal-event {
+        entity: entity-id,
+        portal: portal-kind,
+        cancelled: bool,
+    }
+
+    /// `on_projectile_hit` (hit entity) / `on_projectile_hit_block` (hit
+    /// block). Not cancellable — the hooks return nothing. `shooter` is
+    /// none only on the hit-block path: ownerless entity hits dispatch no
+    /// event at all (`gameplay/entities.rs:3066-3072` fires the hook only
+    /// when the projectile has an owner).
+    record projectile-hit-event {
+        /// Resolved owner eid.
+        shooter: option<entity-id>,
+        hit-entity: option<entity-id>,
+        hit-block: option<block-pos>,
+        /// Projectile item id ("snowball", "ender_pearl", …); empty on the
+        /// hit-entity path.
+        item-name: string,
+    }
+
+    /// The `ClickType` subset the plugin distinguishes
+    /// (`InventoryClickEvent.getClick()`).
+    enum click-type {
+        left,
+        right,
+        /// Shift + click.
+        shift-left,
+        shift-right,
+        /// Number keys: `hotbar` is the target slot (1-9).
+        number-key,
+        /// `SWAP_OFFHAND` (F).
+        swap-offhand,
+        /// `DROP` / `CONTROL_DROP`.
+        drop,
+        drop-all,
+        /// `DOUBLE_CLICK`, `MIDDLE`, `CREATIVE`, `UNKNOWN`.
+        other,
+    }
+
+    /// `InventoryClickEvent` — a container click with the pre-click stacks
+    /// plus the slot/action fidelity the plugin's menu code branches on.
+    record inventory-click-event {
+        player: player-id,
+        /// `getSlot()` — the raw slot index (`-999` = outside the window).
+        slot: s32,
+        /// `getRawSlot()` vs `getSlot()`: true when the click landed in the
+        /// player's own inventory rather than the container's top grid
+        /// (`event.getClickedInventory() == player inventory`).
+        player-inventory: bool,
+        click-type: click-type,
+        /// The hotbar key for `number-key` (1-9), else 0.
+        hotbar-key: s32,
+        /// `isShiftClick()`, which the plugin checks directly rather than
+        /// through the click-type enum.
+        shift: bool,
+        /// The clicked slot's stack before the click
+        /// (`event.getCurrentItem()`) — mutable (`setCurrentItem`): a rewrite
+        /// lands in the live slot before the click engine reads it.
+        current: option<item-stack>,
+        /// The cursor stack before the click (`event.getCursor()`) —
+        /// mutable (`setCursor`), written back to the live cursor.
+        cursor: option<item-stack>,
+        cancelled: bool,
+        /// `event.getView().getTopInventory().getType()` as `menu-kind`
+        /// (the open container's kind, `menu-kind` as `inventory-drag`
+        /// carries it).
+        menu: menu-kind,
+        /// The open container's own input grid (`event.getInventory()`), in
+        /// slot order — for a grindstone the two input slots. Empty for a
+        /// menu with no top grid, and for the player's own inventory.
+        grid: list<item-stack>,
+    }
+
+    /// Mode answer to a GUI click (`on_gui_click` → `GuiClick`).
+    enum gui-click-result {
+        /// `event.setCancelled(true)` — slot contents restored client-side.
+        cancel,
+        /// Let the click run (pickup / shift-move like a real chest slot).
+        allow,
+        /// Close the menu after the click.
+        close,
+    }
+
+    /// Which GUI the event is about, from the plugin's side.
+    enum gui-kind {
+        /// Any menu this plugin did not open (chest, crafting table, another
+        /// plugin's GUI).
+        other,
+        /// Opened by `gui.open`.
+        simple,
+        /// Opened by `gui.open-free`.
+        free,
+        /// Opened by `gui.open-team-inventory`.
+        team-inventory,
+    }
+
+    /// `on_gui_click(player, slot, input, button)` — `input` is the raw
+    /// click-type id so modes can distinguish shift-pickups. The mutable
+    /// `result` is this event's cancel mechanism (no `cancelled` field).
+    /// `items` is the top grid's non-empty slots as they are when the event
+    /// is dispatched (after the click engine's own item movement, which is
+    /// what the compiled hook reads from `menu.locals`); it is filled for
+    /// `free` only and empty for every other kind.
+    record gui-click-event {
+        player: player-id,
+        slot: s32,
+        input: s32,
+        button: s32,
+        kind: gui-kind,
+        items: list<gui-item>,
+        %result: gui-click-result,
+    }
+
+    /// Where a respawn lands (`on_respawn` → `RespawnChoice`).
+    variant respawn-choice {
+        default,
+        spectate(vec3),
+    }
+
+    /// `on_respawn` — dead players never respawn alive in Meetups
+    /// (`hardcore=true` parity); the mode reroutes them to spectator.
+    record player-respawn-event {
+        player: player-id,
+        respawn: respawn-choice,
+    }
+
+    /// Extension — `on_teleport_denied` (denial follow-up for a vetoed
+    /// `player-teleport`).
+    record teleport-denied-event {
+        player: player-id,
+    }
+
+    /// Extension — `duel_respawn_hook` (post-`respawn()` stash restore).
+    record duel-respawn-event {
+        player: player-id,
+    }
+
+    /// Extension — `on_health_score` (`ceil(health + absorption)` changed).
+    record health-score-event {
+        player: player-id,
+        score: s32,
+    }
+
+    /// `EntityPotionEffectEvent.Action` — the write a potion-effect change is
+    /// gating (`PotionEffectAction`, `on_potion_effect`).
+    enum potion-effect-action {
+        /// `Action.ADDED` — the effect was not active.
+        added,
+        /// `Action.CHANGED` — an active effect is being overwritten.
+        changed,
+        /// `Action.REMOVED` — one effect is dropped.
+        removed,
+        /// `Action.CLEARED` — every effect is dropped at once.
+        cleared,
+        /// `Action.EXPIRATION` — the duration ran out.
+        expired,
+    }
+
+    /// Menu identity for `inventory-drag` — `beichen_menu::MenuKind` without
+    /// its block position or payload. `furnace`, `blast-furnace` and `smoker`
+    /// are the three `MenuKind::Furnace` families.
+    enum menu-kind {
+        player,
+        crafting,
+        chest,
+        enchant,
+        anvil,
+        smithing,
+        grindstone,
+        brewing,
+        furnace,
+        blast-furnace,
+        smoker,
+        shulker,
+        ender-chest,
+        entity-chest,
+        mount-inventory,
+        stonecutter,
+        loom,
+        cartography,
+        gui,
+        team-inventory,
+        merchant,
+        beacon,
+        lectern,
+        hopper,
+        dispenser,
+        crafter,
+        free-gui,
+    }
+
+    /// `MerchantOffer` as its `mc_protocol` `Encode`/`Decode` bytes
+    /// (`MerchantOffer.writeToStream`, `MerchantOffer.java:238-249`) — the
+    /// `item-stack` byte convention. An absent or zero-length value cancels
+    /// the offer (`AbstractVillager.tryAcquireTrade` skips a cancelled offer).
+    type merchant-offer = list<u8>;
+
+    /// `on_potion_effect` (`EntityPotionEffectEvent`, `LivingEntity.java:1022`
+    /// addEffect, `:984` removeAllEffects, plus expiry) — fired before an
+    /// effect is added, changed, removed, cleared or expired. `effect` is the
+    /// instance being written (none for a pure removal or a clear); its
+    /// duration, amplifier, ambient, particle and icon fields are mutable
+    /// (`SlowFallingNerf` rewrites the duration), the registry name is read
+    /// only. `cancelled` vetoes the write.
+    record potion-effect-event {
+        player: player-id,
+        action: potion-effect-action,
+        effect: option<effect-spec>,
+        cancelled: bool,
+    }
+
+    /// `on_craft_item` (`CraftItemEvent`, `ServerGamePacketListenerImpl.java:1967`)
+    /// — the packed crafting-result slot was taken. `%result` is the stack the
+    /// recipe produced (`getCurrentItem`), mutable. `cancelled` restores the grid.
+    record craft-item-event {
+        player: player-id,
+        %result: item-stack,
+        cancelled: bool,
+    }
+
+    /// `on_prepare_item_craft` (`PrepareItemCraftEvent`) — the crafting preview
+    /// was recomputed. `matrix` is the grid (`getMatrix()`); `%result` is the
+    /// preview (`setResult`, mutable: none clears it). Not cancellable.
+    record prepare-item-craft-event {
+        player: player-id,
+        matrix: list<item-stack>,
+        %result: option<item-stack>,
+    }
+
+    /// `on_item_held` (`PlayerItemHeldEvent`,
+    /// `ServerGamePacketListenerImpl.java:1491`) — a hotbar switch to `slot`
+    /// (0..8). `cancelled` vetoes the switch.
+    record item-held-event {
+        player: player-id,
+        slot: s32,
+        cancelled: bool,
+    }
+
+    /// `on_pickup_item` (`EntityPickupItemEvent`, `ItemEntity.java:345`) —
+    /// `item` is the ground item entity, `stack` its stack (mutable).
+    /// `cancelled` leaves the item on the ground.
+    record pickup-item-event {
+        player: player-id,
+        item: entity-id,
+        stack: item-stack,
+        cancelled: bool,
+    }
+
+    /// `PlayerPickupArrowEvent` (`AbstractArrow.tryPickup`, `AbstractArrow.java:652-658`) — a
+    /// player is about to take a stuck arrow or trident. `cancelled` leaves it in the ground.
+    record player-pickup-arrow-event {
+        player: player-id,
+        arrow: entity-id,
+        cancelled: bool,
+    }
+
+    /// `on_drop_item` (`PlayerDropItemEvent`, `LivingEntity.java:792`) — fired
+    /// before the dropped item entity spawns. `cancelled` keeps the stack in
+    /// the inventory.
+    record drop-item-event {
+        player: player-id,
+        cancelled: bool,
+    }
+
+    /// `on_leaves_decay` (`LeavesDecayEvent`, `LeavesBlock.java:66-79`) — a
+    /// decaying leaf is about to drop and be removed. The compiled hook takes
+    /// no `Server` (it runs inside a level borrow), so the guest dispatch is
+    /// deferred to the next `on_tick` (R-NEW-AuditWorldDispatch); the one-tick
+    /// delay is inert because the hook has no veto.
+    ///
+    /// `extra-drops` is the mutable half: the stacks the hook adds on top of
+    /// the vanilla drop list, spawned at the block centre
+    /// (`AppleRateListener.onLeavesDecay`'s `dropItemNaturally`). It starts
+    /// empty; the host spawns every stack it carries when the deferred event
+    /// returns.
+    record leaves-decay-event {
+        pos: block-pos,
+        state: block-state,
+        extra-drops: list<item-stack>,
+    }
+
+    /// `on_item_spawn` (`ItemSpawnEvent`) — an item entity is about to be
+    /// created in `%world` at `pos`; `stack` is its stack (`getItemStack`),
+    /// mutable.
+    record item-spawn-event {
+        %world: world-id,
+        pos: vec3,
+        stack: item-stack,
+    }
+
+    /// `on_dimension_change` (`PlayerChangedWorldEvent` at MONITOR,
+    /// `LogEvents.java:73-79`) — the player already stands in `to`; `%from` is
+    /// the world they left. Observe-only.
+    record dimension-change-event {
+        player: player-id,
+        %from: world-id,
+        to: world-id,
+    }
+
+    /// `on_attack` (vanilla `Player.attack`, the melee gate before damage) —
+    /// `attacker` swings at `target`. `cancelled` skips the attack.
+    record attack-event {
+        attacker: entity-id,
+        target: entity-id,
+        cancelled: bool,
+    }
+
+    /// `on_enchant_item` (`EnchantItemEvent`, `EnchantmentMenu.java:155`) —
+    /// `cost` is the offer's level requirement and `button` the clicked offer
+    /// (0-2). `enchants` is `getEnchantsToAdd()` as `(registry name, level)`
+    /// pairs, mutable: an entry is kept (its level may change) or dropped, and
+    /// an emptied list aborts the enchant. A name the offer did not carry is
+    /// ignored. `cancelled` keeps the item and the lapis.
+    record enchant-item-event {
+        player: player-id,
+        table: block-pos,
+        cost: s32,
+        button: s32,
+        enchants: list<tuple<string, s32>>,
+        cancelled: bool,
+    }
+
+    /// `on_prepare_anvil` (`PrepareAnvilEvent`, `AnvilMenu.java:140`) — the
+    /// anvil output was recomputed. `%result` is mutable (none clears it).
+    /// Not cancellable.
+    record prepare-anvil-event {
+        player: player-id,
+        %result: option<item-stack>,
+        /// The anvil's two input stacks as the menu holds them when the
+        /// output is recomputed (`event.getInventory().getFirstItem()` /
+        /// `getSecondItem()`, menu locals 0 and 1): the first and second
+        /// slots, empty when unset. Read-only.
+        inputs: list<item-stack>,
+    }
+
+    /// `on_regain_health` (`EntityRegainHealthEvent`, `LivingEntity.java:1159`)
+    /// — a heal of `amount` is about to land. `cancelled` drops it.
+    record regain-health-event {
+        player: player-id,
+        amount: f32,
+        cancelled: bool,
+    }
+
+    /// `on_food_level_change` (`FoodLevelChangeEvent`, `FoodData.java` #1/#2) —
+    /// `level` is the proposed food level, mutable (clamped 0..=20 afterwards).
+    /// `cancelled` keeps the current level.
+    record food-level-change-event {
+        player: player-id,
+        level: s32,
+        cancelled: bool,
+    }
+
+    /// `on_explode` (`EntityExplodeEvent` / `BlockExplodeEvent`,
+    /// `ServerExplosion.java:218`) — the blast's `center`, the `source` entity
+    /// and the `blocks` it would destroy (mutable). `cancelled` skips the
+    /// block damage; the explosion still plays.
+    record explode-event {
+        center: vec3,
+        source: option<entity-id>,
+        blocks: list<block-pos>,
+        cancelled: bool,
+    }
+
+    /// `on_potion_splash` (`PotionSplashEvent`, `ThrownSplashPotion.java:58`) —
+    /// the splash potion landed at `pos`; `thrower` is the entity that threw it.
+    /// `cancelled` stops the effects landing.
+    record potion-splash-event {
+        thrower: option<entity-id>,
+        pos: vec3,
+        cancelled: bool,
+    }
+
+    /// `on_item_damage` (`PlayerItemDamageEvent`, `ItemStack.java:444`) —
+    /// `amount` durability is about to be consumed from `item-name`.
+    /// `cancelled` keeps the durability.
+    record item-damage-event {
+        player: player-id,
+        item-name: string,
+        amount: s32,
+        cancelled: bool,
+    }
+
+    /// `on_block_drop_item` (`BlockDropItemEvent`, `Block.java:474`) — the
+    /// vanilla drop list of the block at `pos`, mutable in place. `cancelled`
+    /// leaves the ground empty (`setDropItems(false)`).
+    record block-drop-item-event {
+        player: player-id,
+        pos: block-pos,
+        state: block-state,
+        drops: list<item-stack>,
+        cancelled: bool,
+    }
+
+    /// `on_advancement` (`PlayerAdvancementDoneEvent`) — `advancement` is the
+    /// full registry key of a real grant (recipe unlocks are filtered out).
+    /// Observe-only; runs after rewards and before the chat announcement.
+    record advancement-event {
+        player: player-id,
+        advancement: string,
+    }
+
+    /// `on_villager_interact` (`PlayerInteractEntityEvent` on an
+    /// `AbstractVillager`) — the trade screen is about to open. `cancelled`
+    /// keeps it closed.
+    record villager-interact-event {
+        player: player-id,
+        villager: entity-id,
+        cancelled: bool,
+    }
+
+    /// `on_trade` (`PlayerTradeEvent`) — a merchant offer was taken.
+    /// Observe-only, not cancellable.
+    record trade-event {
+        player: player-id,
+    }
+
+    /// `on_sneak` (`PlayerToggleSneakEvent`) — the sneak state edge; `sneaking`
+    /// is the new state. Observe-only.
+    record sneak-event {
+        player: player-id,
+        sneaking: bool,
+    }
+
+    /// `on_gamemode_change` (`PlayerGameModeChangeEvent` at MONITOR) — observed
+    /// after `mode` was applied. Observe-only.
+    record game-mode-change-event {
+        player: player-id,
+        mode: game-mode,
+    }
+
+    /// `on_entity_interact` (`PlayerInteractEntityEvent`) — `handleInteract`
+    /// before the entity's own interact runs. `entity` may name a player.
+    /// `cancelled` denies the interact.
+    record entity-interact-event {
+        player: player-id,
+        entity: entity-id,
+        hand: hand,
+        cancelled: bool,
+    }
+
+    /// `on_fish` (`PlayerFishEvent`, `FishingHook.java:472-481`) — `state` is
+    /// the Bukkit `State` name (`fishing` or `caught_fish`); `caught` is the
+    /// caught stack, mutable (none when no catch). `cancelled` ends the cast or
+    /// spawns no item.
+    record fish-event {
+        player: player-id,
+        state: string,
+        caught: option<item-stack>,
+        cancelled: bool,
+    }
+
+    /// `on_weather_change` (`WeatherChangeEvent` / `ThunderChangeEvent`) — the
+    /// flag of `%world` is about to become `to`; `thunder` selects the flag.
+    /// `cancelled` keeps the previous state.
+    record weather-change-event {
+        %world: world-id,
+        thunder: bool,
+        to: bool,
+        cancelled: bool,
+    }
+
+    /// `on_world_load` (`WorldLoadEvent`) — `%world` finished loading.
+    /// Observe-only.
+    record world-load-event {
+        %world: world-id,
+    }
+
+    /// `portal_create_allowed` (`PortalCreateEvent`, fired by a fire completing
+    /// a portal frame). Dispatched from the next `on_tick` (R-NEW-AuditWorldDispatch):
+    /// the only call site (`BaseFireBlock.onPlace`) runs inside a `LevelCtx`
+    /// borrow, so the guest dispatch is deferred and the veto is applied when
+    /// the fire is re-lit — the compiled hook answers at the same call site,
+    /// so both orders leave the frame unlit.
+    record portal-create-event {
+        pos: block-pos,
+        reason: string,
+        cancelled: bool,
+    }
+
+    /// `hopper_pickup_allowed` (`InventoryPickupItemEvent`, a hopper pulling a
+    /// ground item). Dispatched at the hopper's `suction_allowed` call site,
+    /// which holds the `Server` (R79).
+    record hopper-pickup-event {
+        pos: block-pos,
+        stack: item-stack,
+        cancelled: bool,
+    }
+
+    /// `InventoryDragEvent`: before quick-craft slot/cursor writes.
+    /// Cancelling applies none of `new-items` and resynchronizes the client.
+    record inventory-drag-event {
+        player: player-id,
+        menu: menu-kind,
+        old-cursor: option<item-stack>,
+        new-items: list<tuple<s32, item-stack>>,
+        cancelled: bool,
+    }
+
+    /// `on_block_break_exp` (`BlockBreakEvent.getExpToDrop`, Paper patch #9) —
+    /// the block XP a harvesting break awards. `xp` is mutable and starts none
+    /// (vanilla): `some(n)` replaces the vanilla amount.
+    record block-break-exp-event {
+        player: player-id,
+        pos: block-pos,
+        state: block-state,
+        xp: option<s32>,
+    }
+
+    /// `on_villager_acquire_trade` (`VillagerAcquireTradeEvent`,
+    /// `AbstractVillager.java.patch` #5) — one generated offer is about to join
+    /// the villager's list. `offer` is mutable; none (or empty) cancels it.
+    record villager-acquire-trade-event {
+        villager: entity-id,
+        profession: string,
+        villager-level: s32,
+        offer: option<merchant-offer>,
+    }
+
+    /// `on_spectate_start` (`PlayerStartSpectatingEntityEvent`,
+    /// `ServerPlayer.java.patch`) — the camera is about to move to `target`.
+    /// `cancelled` rolls the camera back.
+    record spectate-start-event {
+        player: player-id,
+        target: entity-id,
+        cancelled: bool,
+    }
+
+    // ---- R78: the combat and melee seams --------------------------------
+    //
+    // Seven observe-only kinds, each dispatched at the same point the
+    // compiled mode calls its own hook with the same ignore-cancelled rule.
+    // None of them can cancel anything.
+
+    /// The `HELD_ITEM_SLOT` client packet reached the server — the packet
+    /// clock's `onSlot` (`CombatPacketTimer.java:67-80`, 2.3.100-B). Fires
+    /// before the switch is vetted, because the packet arrived either way.
+    record hotbar-packet-event {
+        player: player-id,
+    }
+
+    /// `CLIENT_TICK_END` — the packet clock's `onTickEnd`
+    /// (`CombatPacketTimer.java:62-65`, 2.3.100-B).
+    record client-tick-end-event {
+        player: player-id,
+    }
+
+    /// The `ATTACK` client packet arrived — the packet clock's `onAttack`
+    /// (`CombatPacketTimer.java:82-91`, 2.3.100-B).
+    record attack-packet-event {
+        player: player-id,
+    }
+
+    /// `PlayerItemHeldEvent` at MONITOR with `ignoreCancelled` — the applied
+    /// hotbar switch, `from` → `to`
+    /// (`CombatSwapTelemetry.onSlotChange`, `telemetry/CombatSwapTelemetry.java:125-168`,
+    /// 2.3.99-B). Fires only when the switch was not vetoed.
+    record applied-slot-change-event {
+        player: player-id,
+        %from: s32,
+        to: s32,
+    }
+
+    /// `EntityDamageByEntityEvent` at MONITOR with `ignoreCancelled` where
+    /// both sides are players (`CombatSwapTelemetry.onPvpHit`,
+    /// `telemetry/CombatSwapTelemetry.java:113-124`, 2.3.99-B).
+    record pvp-hit-event {
+        attacker: player-id,
+        victim: player-id,
+    }
+
+    /// `PlayerShieldDisableEvent` at MONITOR with `ignoreCancelled`
+    /// (`CombatSwapTelemetry.onShieldDisable`,
+    /// `telemetry/CombatSwapTelemetry.java:169-207`, 2.3.99-B).
+    record shield-disarm-event {
+        attacker: player-id,
+        victim: player-id,
+    }
+
+    /// A melee hit LANDED on a living target — `EntityDamageByEntityEvent` at
+    /// MONITOR with `ignoreCancelled` for the attacker's main-hand item
+    /// (`CustomItemManager.onPlayerDamageEntity`,
+    /// `api/items/CustomItemManager.java:130-146`: the plugin item's
+    /// `onAttackEntity` reads `event.isCritical()`). Fires after the damage
+    /// applied. `target` may name a player or a mob.
+    record melee-hit-event {
+        attacker: player-id,
+        target: entity-id,
+        critical: bool,
+        /// Post-mitigation health damage, before clamping health to zero.
+        final-damage: f32,
+    }
+
+    /// `ProjectileLaunchEvent` (Paper, observe-only: this API does not cancel
+    /// it). Fired once for each player-owned projectile entity the server
+    /// spawns, after the projectile is in the world. `projectile` is its
+    /// network id, `kind` its entity type name ("minecraft:arrow",
+    /// "minecraft:snowball", …) and `shooter` the launching player. Only
+    /// entities whose vanilla class extends `Projectile` fire it; a firework
+    /// rocket does not (`FireworkRocketEntity`).
+    record projectile-launch-event {
+        projectile: entity-id,
+        shooter: player-id,
+        kind: string,
+    }
+
+    // ---- R79: fireball, explosion prime and menu close ------------------
+
+    /// `ProjectileHitEvent` against a fireball (`Fireball.onHit`,
+    /// `Fireball.java:38-58`) — fired once per landed hit, before the hit
+    /// applies and before the explosion (`LargeFireball.onHit`).
+    /// Observe-only.
+    record fireball-hit-event {
+        fireball: entity-id,
+        cancelled: bool,
+    }
+
+    /// `ExplosionPrimeEvent` — fired from `LargeFireball.onHit`
+    /// (`LargeFireball.java:30-38`) before `level.explode`, with the vanilla
+    /// radius and fire flag. `radius`/`fire` are mutable (`setRadius` /
+    /// `setFire`); `cancelled` skips the explosion (the compiled hook's
+    /// `None`).
+    record explosion-prime-event {
+        fireball: entity-id,
+        /// `ExplosionPrimeEvent.getRadius()` — mutable (`setRadius`).
+        radius: f32,
+        /// `ExplosionPrimeEvent.getFire()` — mutable (`setFire`).
+        fire: bool,
+        cancelled: bool,
+    }
+
+    /// `AbstractContainerMenu.removed` (`on_menu_close`) — the open menu is
+    /// closing. Observe-only. `items` is the top grid's non-empty slots as
+    /// they are at close; filled for `free` only.
+    record menu-close-event {
+        player: player-id,
+        kind: gui-kind,
+        items: list<gui-item>,
+    }
+
+    /// Paper `EntityRemoveEvent`: non-player lifecycle notification.
+    /// Dimension transitions additionally identify the old entity's removal.
+    enum entity-remove-cause {
+        death, despawn, drop, enter-block, explode, hit, merge,
+        out-of-world, pickup, player-quit, plugin, transformation, unload,
+        discard, dimension-change,
+    }
+
+    record entity-remove-event {
+        entity: entity-id,
+        cause: entity-remove-cause,
+    }
+
+    /// Paper `PlayerLeashEntityEvent`, before replacing a link or consuming a lead.
+    record player-leash-entity-event {
+        player: player-id,
+        entity: entity-id,
+        holder: entity-id,
+        hand: hand,
+        cancelled: bool,
+    }
+
+    /// Paper `EntityMountEvent`; the rider may be a player or a mob.
+    record entity-mount-event {
+        entity: entity-id,
+        vehicle: entity-id,
+        cancelled: bool,
+    }
+
+    /// Paper `EntityPickupItemEvent` for a non-player pickup.
+    record entity-pickup-item-event {
+        entity: entity-id,
+        item: entity-id,
+        stack: item-stack,
+        cancelled: bool,
+    }
+
+    /// Paper `EntityDropItemEvent`, before creating the dropped item.
+    record entity-drop-item-event {
+        entity: entity-id,
+        stack: item-stack,
+        cancelled: bool,
+    }
+
+    /// Paper `ProjectileHitEvent#getEntity`, including ownerless entity hits.
+    /// Separate from the legacy `projectile-hit` payload (R129, additive).
+    record projectile-impact-event {
+        projectile: entity-id,
+        shooter: option<entity-id>,
+        hit-entity: option<entity-id>,
+        hit-block: option<block-pos>,
+    }
+
+    /// A chest, barrel, shulker box or ender chest was opened by `opener`: the
+    /// `CONTAINER_OPEN` moment, after the menu opened. `viewers` is the audience
+    /// of the open's lid animation, open sound and block event. The host passes
+    /// every player in the opener's level; the guest's returned list narrows it.
+    /// Ids the host did not pass are ignored, so a guest cannot add a viewer. The
+    /// host's silence for a vanished opener is the guest's own answer, given through `silent`.
+    record container-open-event {
+        opener: player-id,
+        dimension: world-id,
+        pos: block-pos,
+        /// Block registry name: `minecraft:chest`, a copper chest stage,
+        /// `minecraft:barrel`, `minecraft:shulker_box` or `minecraft:ender_chest`.
+        container: string,
+        /// Mutable: the viewers who receive the open animation, sound and block event.
+        viewers: list<player-id>,
+        /// Mutable: `true` makes the open silent, as SuperVanish's `OpenChestsSilently` does for a
+        /// vanished opener. The lid stays shut and the opener is no vibration source. The host keeps
+        /// the answer on the opener until the close, which reaches the same viewers.
+        silent: bool,
+    }
+
+    /// One changed slot of a player's 46-slot inventory, in `InventoryMenu`
+    /// order (result 0, grid 1-4, armor 5-8, main 9-35, hotbar 36-44, offhand 45).
+    record inventory-slot-change {
+        slot: s32,
+        before: item-stack,
+        after: item-stack,
+    }
+
+    /// The slots of `player`'s inventory that changed during one tick, ascending,
+    /// one record per player per tick. Dispatched only while a guest listens. The
+    /// first tick a listener is present takes the baseline and reports nothing.
+    /// Observe-only.
+    record inventory-changed-event {
+        player: player-id,
+        changes: list<inventory-slot-change>,
+    }
+
+    /// The slots of `player`'s ender chest (27) that changed during one tick, ascending,
+    /// one record per player per tick. The same contract as `inventory-changed`: dispatched
+    /// only while a guest listens, the first listened tick takes the baseline, observe-only.
+    record ender-chest-changed-event {
+        player: player-id,
+        changes: list<inventory-slot-change>,
+    }
+
+    /// The top grid's non-empty slots of a free GUI after an allowed click ran the click
+    /// engine (`gui-click` answered `allow`). Observe-only: the guest diffs `items` against
+    /// its own copy. Dispatched only while a guest listens; free GUIs only.
+    record gui-click-applied-event {
+        player: player-id,
+        items: list<gui-item>,
+    }
+
+    /// Every event the host can dispatch.
+    variant event {
+        player-join(player-join-event),
+        player-quit(player-quit-event),
+        async-chat(async-chat-event),
+        player-command-preprocess(player-command-preprocess-event),
+        entity-damage(entity-damage-event),
+        player-death(player-death-event),
+        block-break(block-break-event),
+        block-place(block-place-event),
+        player-interact(player-interact-event),
+        player-animation(player-animation-event),
+        player-item-consume(player-item-consume-event),
+        player-teleport(player-teleport-event),
+        player-move(player-move-event),
+        player-portal(player-portal-event),
+        projectile-hit(projectile-hit-event),
+        inventory-click(inventory-click-event),
+        gui-click(gui-click-event),
+        gui-click-applied(gui-click-applied-event),
+        player-respawn(player-respawn-event),
+        teleport-denied(teleport-denied-event),
+        duel-respawn(duel-respawn-event),
+        health-score(health-score-event),
+        entity-death(entity-death-event),
+        creature-spawn(creature-spawn-event),
+        loot-generate(loot-generate-event),
+        dialog-response(dialog-response-event),
+        potion-effect(potion-effect-event),
+        craft-item(craft-item-event),
+        prepare-item-craft(prepare-item-craft-event),
+        item-held(item-held-event),
+        pickup-item(pickup-item-event),
+        drop-item(drop-item-event),
+        leaves-decay(leaves-decay-event),
+        item-spawn(item-spawn-event),
+        dimension-change(dimension-change-event),
+        attack(attack-event),
+        enchant-item(enchant-item-event),
+        prepare-anvil(prepare-anvil-event),
+        regain-health(regain-health-event),
+        food-level-change(food-level-change-event),
+        explode(explode-event),
+        potion-splash(potion-splash-event),
+        item-damage(item-damage-event),
+        block-drop-item(block-drop-item-event),
+        advancement(advancement-event),
+        villager-interact(villager-interact-event),
+        trade(trade-event),
+        sneak(sneak-event),
+        game-mode-change(game-mode-change-event),
+        entity-interact(entity-interact-event),
+        fish(fish-event),
+        weather-change(weather-change-event),
+        world-load(world-load-event),
+        portal-create(portal-create-event),
+        hopper-pickup(hopper-pickup-event),
+        inventory-drag(inventory-drag-event),
+        block-break-exp(block-break-exp-event),
+        villager-acquire-trade(villager-acquire-trade-event),
+        spectate-start(spectate-start-event),
+        hotbar-packet(hotbar-packet-event),
+        client-tick-end(client-tick-end-event),
+        attack-packet(attack-packet-event),
+        applied-slot-change(applied-slot-change-event),
+        pvp-hit(pvp-hit-event),
+        shield-disarm(shield-disarm-event),
+        melee-hit(melee-hit-event),
+        fireball-hit(fireball-hit-event),
+        explosion-prime(explosion-prime-event),
+        menu-close(menu-close-event),
+        projectile-launch(projectile-launch-event),
+        entity-remove(entity-remove-event),
+        player-leash-entity(player-leash-entity-event),
+        entity-mount(entity-mount-event),
+        entity-pickup-item(entity-pickup-item-event),
+        entity-drop-item(entity-drop-item-event),
+        projectile-impact(projectile-impact-event),
+        container-open(container-open-event),
+        inventory-changed(inventory-changed-event),
+        ender-chest-changed(ender-chest-changed-event),
+        player-pickup-arrow(player-pickup-arrow-event),
+        resource-pack-status(resource-pack-status-event),
+        plugin-message(plugin-message-event),
+        region-job-finished(region-job-finished-event),
+        entity-portal(entity-portal-event),
+    }
+
+    /// One case per `event` case — the registration key.
+    enum event-kind {
+        player-join,
+        player-quit,
+        async-chat,
+        player-command-preprocess,
+        entity-damage,
+        player-death,
+        block-break,
+        block-place,
+        player-interact,
+        player-animation,
+        player-item-consume,
+        player-teleport,
+        player-move,
+        player-portal,
+        projectile-hit,
+        inventory-click,
+        gui-click,
+        gui-click-applied,
+        player-respawn,
+        teleport-denied,
+        duel-respawn,
+        health-score,
+        entity-death,
+        creature-spawn,
+        loot-generate,
+        dialog-response,
+        potion-effect,
+        craft-item,
+        prepare-item-craft,
+        item-held,
+        pickup-item,
+        drop-item,
+        leaves-decay,
+        item-spawn,
+        dimension-change,
+        attack,
+        enchant-item,
+        prepare-anvil,
+        regain-health,
+        food-level-change,
+        explode,
+        potion-splash,
+        item-damage,
+        block-drop-item,
+        advancement,
+        villager-interact,
+        trade,
+        sneak,
+        game-mode-change,
+        entity-interact,
+        fish,
+        weather-change,
+        world-load,
+        portal-create,
+        hopper-pickup,
+        inventory-drag,
+        block-break-exp,
+        villager-acquire-trade,
+        spectate-start,
+        hotbar-packet,
+        client-tick-end,
+        attack-packet,
+        applied-slot-change,
+        pvp-hit,
+        shield-disarm,
+        melee-hit,
+        fireball-hit,
+        explosion-prime,
+        menu-close,
+        projectile-launch,
+        entity-remove,
+        player-leash-entity,
+        entity-mount,
+        entity-pickup-item,
+        entity-drop-item,
+        projectile-impact,
+        container-open,
+        inventory-changed,
+        ender-chest-changed,
+        player-pickup-arrow,
+        resource-pack-status,
+        plugin-message,
+        region-job-finished,
+        entity-portal,
+    }
+
+    /// Register a handler; returns its handler id (passed back to
+    /// `on-event`). Legal only during `on-enable` — later calls trap.
+    register: func(kind: event-kind, priority: priority, ignore-cancelled: bool) -> u32;
+
+    /// Mute (`listening` false) or unmute this plugin's handlers for `kind`
+    /// (R-NEW-longcat-AuditWorldDispatch). A muted kind is skipped by dispatch and
+    /// drops out of the host's enabled-kind set, so the host answers the neutral
+    /// verdict without a guest call. Unlike `register`, it is legal at any time: the
+    /// guest sets it when a scenario that listens for the kind toggles, as the
+    /// compiled `listens()` follows the active pack.
+    set-listening: func(kind: event-kind, listening: bool);
+
+    /// Register interest in the incoming plugin-message channel `channel`
+    /// (`Messenger.registerIncomingPluginChannel`): the client's payloads on it reach
+    /// this plugin's `plugin-message` handler, and no other guest's. `channel` is a
+    /// `namespace:path` name in lowercase, at most 32767 characters
+    /// (`Messenger.MAX_CHANNEL_SIZE`). False for a name Bukkit refuses (no `:`, not
+    /// lowercase, too long) and for the reserved `minecraft:register`,
+    /// `minecraft:unregister` and `minecraft:brand`. Legal at any time.
+    register-incoming-channel: func(channel: string) -> bool;
+
+    /// Drop this plugin's interest in `channel` (`Messenger.unregisterIncomingPluginChannel`).
+    unregister-incoming-channel: func(channel: string);
+}

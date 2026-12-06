@@ -1,0 +1,83 @@
+package beichenmc:plugin@0.14.0;
+
+/// Runtime crafting-recipe registration — Bukkit's `Server.addRecipe` /
+/// `removeRecipe` / `clearRecipes` (`RecipeManager.registerAll`, the
+/// `paper-plugin.yml`-era plugin recipe API).
+///
+/// Recipes registered here are matched BEFORE the vanilla table
+/// (`beichen_menu::recipes::find_crafting`, `recipes.rs:1488-1492`), so a
+/// custom recipe shadows a vanilla one with the same inputs — the golden
+/// head replacing the vanilla player-head craft is exactly that case.
+interface recipes {
+    use types.{item-stack};
+
+    /// One ingredient: either an item id or an item tag
+    /// (`Ingredient.Items` / `Ingredient.Tag`, `recipes.rs:29-33`).
+    variant ingredient {
+        /// A registry item name, e.g. "minecraft:gold_ingot".
+        item(string),
+        /// An item tag, e.g. "minecraft:planks".
+        tag(string),
+    }
+
+    /// A shaped recipe (`ShapedRecipeBuilder`): `pattern` rows top-to-bottom,
+    /// each an equal-length string of ingredient keys (a space is an empty
+    /// cell), and `keys` maps a one-character key to its ingredient.
+    /// `output` is the encoded output stack (count and components ride the
+    /// stack, per the `item-stack` convention).
+    record shaped-recipe {
+        /// `NamespacedKey` — the id `remove-recipe` takes.
+        id: string,
+        /// Row strings, e.g. ["III", "IHI", "III"].
+        pattern: list<string>,
+        /// `(key, ingredient)` pairs for every non-space pattern character.
+        keys: list<tuple<string, ingredient>>,
+        output: item-stack,
+    }
+
+    /// A shapeless recipe (`ShapelessRecipeBuilder`): the ingredient list in
+    /// vanilla's order (`ShapelessRecipe.getIngredients`).
+    record shapeless-recipe {
+        id: string,
+        ingredients: list<ingredient>,
+        output: item-stack,
+    }
+
+    /// `Bukkit.addRecipe` — register (or replace, by `id`) a shaped recipe.
+    /// Returns false when the pattern is ragged, a key is unmapped, the id is
+    /// already owned by another plugin, or the output stack does not decode.
+    add-shaped: func(recipe: shaped-recipe) -> bool;
+
+    /// `Bukkit.addRecipe` — register (or replace, by `id`) a shapeless
+    /// recipe. Returns false when an ingredient id is unknown or the output
+    /// stack does not decode.
+    add-shapeless: func(recipe: shapeless-recipe) -> bool;
+
+    /// `Bukkit.removeRecipe(NamespacedKey)` — drop every custom recipe with
+    /// this id; returns whether one was removed.
+    remove: func(id: string) -> bool;
+
+    /// `Bukkit.clearRecipes` for this plugin's recipes — drop every custom
+    /// recipe the plugin registered (a round teardown). Returns the count.
+    clear: func() -> u32;
+
+    // --- R-NEW-WasmSuiteMisc: `RecipeManager.removeRecipe` on a VANILLA key ---
+    //
+    // `DeathLocatorScen.java:33-36` calls
+    // `Bukkit.removeRecipe(NamespacedKey.minecraft("recovery_compass"))` and
+    // `:57` re-adds the removed vanilla recipe from the copy it kept. There is
+    // no WIT call for a vanilla table entry today, so the guest could neither
+    // hide the vanilla craft nor restore it.
+
+    /// `Bukkit.removeRecipe(NamespacedKey)` for a VANILLA recipe id — the id
+    /// stops matching in `find_crafting` and leaves the recipe book
+    /// (`beichen_menu::recipes::disable_vanilla`). Calling it for an id that is
+    /// already hidden is a no-op. Returns whether any caller now hides it.
+    disable-vanilla: func(id: string) -> bool;
+
+    /// The restore half: `Bukkit.addRecipe(original)` after a
+    /// `removeRecipe` (`DeathLocatorScen.java:55-62`,
+    /// `beichen_menu::recipes::enable_vanilla`). Returns whether the id was
+    /// hidden before the call.
+    enable-vanilla: func(id: string) -> bool;
+}

@@ -1,0 +1,829 @@
+//! The loader's bookkeeping, free of host calls: which queries a player's
+//! permissions still owe, what came back, and which resolutions changed since the
+//! last publish. `lib.rs` moves the queries and their results across the `db`
+//! interface; this module decides what they mean.
+//!
+//! A join (or a refresh) starts a job per player: one `luckperms_players` query and one
+//! `luckperms_user_permissions` query. The group table is shared: one
+//! `luckperms_group_permissions` query serves every job in a cycle. A job finishes when
+//! both its rows are in and the group table is loaded, then resolves and publishes only if
+//! the result differs from the last publish.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::resolve::{Context, GroupTable, PermNode, PrimaryCalc, Resolved, normalize_group, resolve_with};
+
+/// One query the loader owes the database. Players are keyed by their dashed UUID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Work {
+    Groups,
+    GroupNames,
+    Player(String),
+    User(String),
+}
+
+/// A changed resolution for one player, to publish with `perms.set-player-perms`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Publish {
+    pub uuid: String,
+    pub resolved: Resolved,
+}
+
+/// The state of one part of a job.
+#[derive(Clone, Debug, PartialEq)]
+enum Part<T> {
+    /// Not yet asked for.
+    Owed,
+    /// Asked for; the answer has not come back.
+    Sent,
+    /// Answered.
+    Done(T),
+}
+
+impl<T> Part<T> {
+    fn is_done(&self) -> bool {
+        matches!(self, Part::Done(_))
+    }
+    fn is_pending(&self) -> bool {
+        matches!(self, Part::Owed | Part::Sent)
+    }
+}
+
+/// One player's resolution in progress. The player part holds the primary group, `None`
+/// when there is no `luckperms_players` row (the `default` group then).
+#[derive(Debug)]
+struct Job {
+    player: Part<Option<String>>,
+    user: Part<Vec<PermNode>>,
+}
+
+/// The rows one player resolved from last, and the context they were resolved in.
+struct Cached {
+    /// The stored primary group, `None` when the player has no `luckperms_players` row.
+    primary: Option<String>,
+    user: Vec<PermNode>,
+    ctx: Context,
+}
+
+pub struct Loader {
+    server_context: String,
+    groups: Option<GroupTable>,
+    groups_owed: bool,
+    groups_sent: bool,
+    names_owed: bool,
+    names_sent: bool,
+    /// The halves of the group table of the refresh cycle in progress; `groups` is swapped in when both are here.
+    pending_groups: Option<GroupTable>,
+    pending_names: Option<Vec<String>>,
+    /// The group-list query failed in this cycle.
+    names_failed: bool,
+    /// `groups` was built without the group list (see [`Loader::commit_groups`]).
+    fallback: bool,
+    notes: Vec<String>,
+    jobs: BTreeMap<String, Job>,
+    published: HashMap<String, Resolved>,
+    /// Every online player's current context, as last reported.
+    contexts: HashMap<String, Context>,
+    /// The loaded rows of every resolved player, kept so a context change re-resolves without a query.
+    cache: HashMap<String, Cached>,
+    calc: PrimaryCalc,
+}
+
+impl Loader {
+    /// A loader defaulting to `parents-by-weight` primary-group calculation.
+    pub fn new(server_context: &str) -> Self {
+        Self {
+            server_context: server_context.to_string(),
+            groups: None,
+            groups_owed: false,
+            groups_sent: false,
+            names_owed: false,
+            names_sent: false,
+            pending_groups: None,
+            pending_names: None,
+            names_failed: false,
+            fallback: false,
+            notes: Vec::new(),
+            jobs: BTreeMap::new(),
+            published: HashMap::new(),
+            contexts: HashMap::new(),
+            cache: HashMap::new(),
+            calc: PrimaryCalc::default(),
+        }
+    }
+
+    /// Use another `primary-group-calculation` (`plugins/perms/config.yml`).
+    pub fn with_primary_calc(mut self, calc: PrimaryCalc) -> Self {
+        self.calc = calc;
+        self
+    }
+
+    /// Start resolving `uuid` (a join, or a player of a refresh). A job already in
+    /// flight is kept as it is.
+    pub fn request(&mut self, uuid: &str) {
+        if self.groups.is_none() {
+            self.groups_owed = true;
+            self.names_owed = true;
+        }
+        self.jobs.entry(uuid.to_string()).or_insert(Job { player: Part::Owed, user: Part::Owed });
+    }
+
+    /// The periodic cycle: reload the group table and re-resolve every online player.
+    pub fn refresh(&mut self, online: &[String]) {
+        // A new cycle: halves still pending from the last one are dropped, never mixed with this cycle's.
+        self.pending_groups = None;
+        self.pending_names = None;
+        self.names_failed = false;
+        self.groups_owed = true;
+        self.names_owed = true;
+        for uuid in online {
+            self.request(uuid);
+        }
+    }
+
+    /// The queries to submit now. Each is marked sent; the caller gives back the ones
+    /// the host refuses with [`Loader::requeue`].
+    pub fn owed(&mut self) -> Vec<Work> {
+        let mut out = Vec::new();
+        if self.groups_owed && !self.groups_sent {
+            self.groups_owed = false;
+            self.groups_sent = true;
+            out.push(Work::Groups);
+        }
+        if self.names_owed && !self.names_sent {
+            self.names_owed = false;
+            self.names_sent = true;
+            out.push(Work::GroupNames);
+        }
+        for (uuid, job) in self.jobs.iter_mut() {
+            if matches!(job.player, Part::Owed) {
+                job.player = Part::Sent;
+                out.push(Work::Player(uuid.clone()));
+            }
+            if matches!(job.user, Part::Owed) {
+                job.user = Part::Sent;
+                out.push(Work::User(uuid.clone()));
+            }
+        }
+        out
+    }
+
+    /// The host refused `work` (too many queries in flight): it is owed again.
+    pub fn requeue(&mut self, work: &Work) {
+        match work {
+            Work::Groups => {
+                self.groups_sent = false;
+                self.groups_owed = true;
+            }
+            Work::GroupNames => {
+                self.names_sent = false;
+                self.names_owed = true;
+            }
+            Work::Player(uuid) => {
+                if let Some(job) = self.jobs.get_mut(uuid) {
+                    job.player = Part::Owed;
+                }
+            }
+            Work::User(uuid) => {
+                if let Some(job) = self.jobs.get_mut(uuid) {
+                    job.user = Part::Owed;
+                }
+            }
+        }
+    }
+
+    /// `work` failed for good. A failed group table is retried on the next refresh; a
+    /// failed player query drops that player's job, so the last publish stays in place.
+    pub fn failed(&mut self, work: &Work) {
+        match work {
+            Work::Groups => self.groups_sent = false,
+            Work::GroupNames => {
+                self.names_sent = false;
+                self.names_failed = true;
+                self.commit_groups();
+            }
+            Work::Player(uuid) | Work::User(uuid) => {
+                self.jobs.remove(uuid);
+            }
+        }
+    }
+
+    pub fn got_groups(&mut self, groups: GroupTable) {
+        self.groups_sent = false;
+        self.pending_groups = Some(groups);
+        self.commit_groups();
+    }
+
+    /// `SELECT name FROM luckperms_groups`: the loaded groups.
+    pub fn got_group_names(&mut self, names: Vec<String>) {
+        self.names_sent = false;
+        self.pending_names = Some(names);
+        self.commit_groups();
+    }
+
+    /// Swap a new group table in once both halves of one refresh cycle are here, so a table never mixes the rows of
+    /// one cycle with the group list of another. Every listed group is loaded (a group with no rows is an empty
+    /// holder) and `default` always is; a group named by a user's node but not listed is a
+    /// ghost the resolver skips, and permission rows left behind by a deleted group do not make it one.
+    ///
+    /// If the group-list query failed this cycle, the previous complete table stays (rows and list from one cycle); with
+    /// no table at all the groups of the permission rows plus `default` are used so players still resolve, and a note
+    /// says ghost filtering is off until the list loads (the next refresh asks again).
+    fn commit_groups(&mut self) {
+        let Some(rows) = &self.pending_groups else { return };
+        if let Some(names) = &self.pending_names {
+            let mut table = GroupTable::new();
+            for name in names.iter().map(|n| normalize_group(n)).chain(std::iter::once(normalize_group("default"))) {
+                table.insert(name.clone(), rows.get(&name).cloned().unwrap_or_default());
+            }
+            self.groups = Some(table);
+            self.fallback = false;
+        } else if self.names_failed {
+            // Keep a previous filtering table (its rows and list are from one cycle); otherwise fall back to the
+            // groups of the permission rows, refreshed every cycle, so players still resolve.
+            if self.groups.is_none() || self.fallback {
+                let mut table = rows.clone();
+                table.entry(normalize_group("default")).or_default();
+                self.groups = Some(table);
+                if !self.fallback {
+                    self.notes.push(
+                        "the luckperms_groups query failed: ghost-group filtering is off until the group list loads".into(),
+                    );
+                }
+                self.fallback = true;
+            }
+        } else {
+            return;
+        }
+        self.pending_groups = None;
+        self.pending_names = None;
+        self.names_failed = false;
+    }
+
+    /// Messages for the operator (the guest logs them at error level), oldest first.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    pub fn got_player(&mut self, uuid: &str, primary: Option<String>) {
+        if let Some(job) = self.jobs.get_mut(uuid) {
+            job.player = Part::Done(primary);
+        }
+    }
+
+    pub fn got_user(&mut self, uuid: &str, rows: Vec<PermNode>) {
+        if let Some(job) = self.jobs.get_mut(uuid) {
+            job.user = Part::Done(rows);
+        }
+    }
+
+    /// The player's current `(world, dimension-type, gamemode)` for every online player, replacing the
+    /// last set (a player that left drops out). Nodes scoped to a world or a context are matched against
+    /// these; [`Loader::finish`] and [`Loader::rewarm`] read them.
+    pub fn set_contexts(&mut self, players: Vec<(String, String, String, String)>) {
+        self.contexts = players
+            .into_iter()
+            .map(|(uuid, world, dimension_type, gamemode)| {
+                (uuid, Context { server: self.server_context.clone(), world, dimension_type, gamemode })
+            })
+            .collect();
+    }
+
+    /// The context of `uuid`: its last [`Loader::set_contexts`] entry, else the bare server context.
+    fn context_of(&self, uuid: &str) -> Context {
+        self.contexts.get(uuid).cloned().unwrap_or_else(|| Context::from(self.server_context.as_str()))
+    }
+
+    /// Whether [`Loader::finish`] has a job to resolve now (the group table and both parts are in).
+    pub fn has_finishable(&self) -> bool {
+        self.groups.is_some() && self.jobs.values().any(|job| job.player.is_done() && job.user.is_done())
+    }
+
+    /// Resolve every job whose rows are in (once the group table is loaded). Returns the
+    /// resolutions that changed; the rest are dropped. `now` is unix seconds.
+    pub fn finish(&mut self, now: i64) -> Vec<Publish> {
+        if self.groups.is_none() {
+            return Vec::new();
+        }
+        let ready: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.player.is_done() && job.user.is_done())
+            .map(|(uuid, _)| uuid.clone())
+            .collect();
+        let mut out = Vec::new();
+        for uuid in ready {
+            let Some(job) = self.jobs.remove(&uuid) else { continue };
+            let (Part::Done(primary), Part::Done(user)) = (job.player, job.user) else { continue };
+            let ctx = self.context_of(&uuid);
+            self.cache.insert(uuid.clone(), Cached { primary, user, ctx });
+            out.extend(self.resolve_cached(&uuid, now));
+        }
+        out
+    }
+
+    /// Re-resolve, from the rows already loaded (no query), every player whose context moved since
+    /// their rows were last resolved: a world change or a game-mode change flips which scoped nodes
+    /// apply. Returns the resolutions that changed.
+    pub fn rewarm(&mut self, now: i64) -> Vec<Publish> {
+        let moved: Vec<String> = self
+            .cache
+            .iter()
+            .filter(|(uuid, cached)| self.contexts.get(*uuid).is_some_and(|ctx| *ctx != cached.ctx))
+            .map(|(uuid, _)| uuid.clone())
+            .collect();
+        let mut out = Vec::new();
+        for uuid in moved {
+            let ctx = self.context_of(&uuid);
+            if let Some(cached) = self.cache.get_mut(&uuid) {
+                cached.ctx = ctx;
+            }
+            out.extend(self.resolve_cached(&uuid, now));
+        }
+        out
+    }
+
+    /// Resolve `uuid` from its cached rows in its cached context; `Some` when it differs from the last publish.
+    fn resolve_cached(&mut self, uuid: &str, now: i64) -> Option<Publish> {
+        let groups = self.groups.as_ref()?;
+        let cached = self.cache.get(uuid)?;
+        let resolved = resolve_with(&cached.user, groups, cached.primary.as_deref(), self.calc, &cached.ctx, now);
+        if self.published.get(uuid) == Some(&resolved) {
+            return None;
+        }
+        self.published.insert(uuid.to_string(), resolved.clone());
+        Some(Publish { uuid: uuid.to_string(), resolved })
+    }
+
+    /// The player left: forget the job and the last publish.
+    pub fn forget(&mut self, uuid: &str) {
+        self.jobs.remove(uuid);
+        self.published.remove(uuid);
+        self.cache.remove(uuid);
+        self.contexts.remove(uuid);
+    }
+
+    /// Whether work is still owed or in flight (the poll keeps running while true). A job
+    /// that waits only for the group table counts as idle, since no query is pending.
+    pub fn busy(&self) -> bool {
+        self.groups_owed
+            || self.groups_sent
+            || self.names_owed
+            || self.names_sent
+            || self.jobs.values().any(|job| job.player.is_pending() || job.user.is_pending())
+    }
+}
+
+/// One cell of a result row, as the host hands it over.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cell {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+fn cell(row: &[Cell], i: usize) -> &Cell {
+    const NULL: Cell = Cell::Null;
+    row.get(i).unwrap_or(&NULL)
+}
+
+fn text(c: &Cell) -> String {
+    match c {
+        Cell::Null => String::new(),
+        Cell::Int(i) => i.to_string(),
+        Cell::Real(f) => f.to_string(),
+        Cell::Text(s) => s.clone(),
+        Cell::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+fn int(c: &Cell) -> i64 {
+    match c {
+        Cell::Int(i) => *i,
+        Cell::Real(f) => *f as i64,
+        Cell::Text(s) => s.trim().parse().unwrap_or(0),
+        Cell::Null | Cell::Bytes(_) => 0,
+    }
+}
+
+/// One permission row from columns `at..at + 6`: permission, value, server, world, expiry, contexts.
+fn node(row: &[Cell], at: usize) -> PermNode {
+    PermNode::new(
+        text(cell(row, at)),
+        int(cell(row, at + 1)) != 0,
+        &text(cell(row, at + 2)),
+        &text(cell(row, at + 3)),
+        int(cell(row, at + 4)),
+        &text(cell(row, at + 5)),
+    )
+}
+
+/// `SELECT username, primary_group FROM luckperms_players`: the primary group of the first row, `None` when there is none.
+pub fn parse_player(rows: &[Vec<Cell>]) -> Option<String> {
+    rows.first().map(|row| text(cell(row, 1)))
+}
+
+/// `SELECT permission, value, server, world, expiry, contexts FROM luckperms_user_permissions`.
+pub fn parse_user(rows: &[Vec<Cell>]) -> Vec<PermNode> {
+    rows.iter().map(|row| node(row, 0)).collect()
+}
+
+/// `SELECT name FROM luckperms_groups`: the loaded group names, lowercase.
+pub fn parse_group_names(rows: &[Vec<Cell>]) -> Vec<String> {
+    rows.iter().map(|row| normalize_group(&text(cell(row, 0)))).collect()
+}
+
+/// `SELECT name, permission, value, server, world, expiry, contexts FROM luckperms_group_permissions`,
+/// keyed by normalized group name.
+pub fn parse_groups(rows: &[Vec<Cell>]) -> GroupTable {
+    let mut table = GroupTable::new();
+    for row in rows {
+        table.entry(normalize_group(&text(cell(row, 0)))).or_default().push(node(row, 1));
+    }
+    table
+}
+
+/// The dashed and the undashed spelling of a UUID (`luckperms_*` stores either).
+/// `None` when `id` is not a UUID, so the caller can refuse it.
+pub fn uuid_forms(id: &str) -> Option<String> {
+    let simple: String = id.chars().filter(|c| *c != '-').collect::<String>().to_ascii_lowercase();
+    if simple.len() != 32 || !simple.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &simple[0..8],
+        &simple[8..12],
+        &simple[12..16],
+        &simple[16..20],
+        &simple[20..32]
+    ))
+}
+
+/// The undashed spelling of a dashed UUID (`uuid_forms`'s second form).
+pub fn undashed(dashed: &str) -> String {
+    dashed.replace('-', "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALICE: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    fn user(permission: &str, value: i64) -> Vec<Cell> {
+        vec![
+            Cell::Text(permission.into()),
+            Cell::Int(value),
+            Cell::Text("global".into()),
+            Cell::Text("global".into()),
+            Cell::Int(0),
+            Cell::Text("{}".into()),
+        ]
+    }
+
+    fn group(name: &str, permission: &str, value: i64) -> Vec<Cell> {
+        let mut row = vec![Cell::Text(name.into())];
+        row.extend(user(permission, value));
+        row
+    }
+
+    #[test]
+    fn uuid_forms_accept_dashed_and_undashed() {
+        assert_eq!(uuid_forms(ALICE).as_deref(), Some(ALICE));
+        assert_eq!(uuid_forms("123E4567E89B12D3A456426614174000").as_deref(), Some(ALICE));
+        assert_eq!(undashed(ALICE), "123e4567e89b12d3a456426614174000");
+        assert_eq!(uuid_forms("NobodyOnline"), None);
+    }
+
+    #[test]
+    fn parse_groups_normalizes_names_and_keeps_row_order() {
+        let rows = vec![group("Staff", "meetups.staff", 1), group("staff", "weight.10", 1), group("", "x", 0)];
+        let table = parse_groups(&rows);
+        assert_eq!(table["staff"].len(), 2);
+        assert_eq!(table["staff"][0].permission, "meetups.staff");
+        assert!(table["default"][0].value == false);
+    }
+
+    #[test]
+    fn parse_player_absent_is_none_present_reads_the_group() {
+        assert_eq!(parse_player(&[]), None);
+        let row = vec![Cell::Text("Alice".into()), Cell::Text("mod".into())];
+        assert_eq!(parse_player(&[row]).as_deref(), Some("mod"));
+    }
+
+    #[test]
+    fn parse_user_reads_bool_and_expiry_columns() {
+        let rows = vec![user("meetups.vote", 1), user("meetups.host", 0)];
+        let nodes = parse_user(&rows);
+        assert!(nodes[0].value);
+        assert!(!nodes[1].value);
+        assert_eq!(nodes[0].expiry, 0);
+    }
+
+    /// Drive a whole join: owed queries, their answers, and the publish.
+    #[test]
+    fn join_resolves_only_after_groups_and_rows_arrive() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        let owed = loader.owed();
+        assert_eq!(owed, vec![Work::Groups, Work::GroupNames, Work::Player(ALICE.into()), Work::User(ALICE.into())]);
+        assert!(loader.owed().is_empty(), "nothing is owed twice");
+
+        loader.got_player(ALICE, Some("mod".into()));
+        loader.got_user(ALICE, parse_user(&[user("meetups.vote", 1), user("group.mod", 1)]));
+        assert!(loader.finish(0).is_empty(), "waits for the group table");
+
+        loader.got_groups(parse_groups(&[group("mod", "weight.5", 1), group("mod", "meetups.staff", 1)]));
+        loader.got_group_names(vec!["mod".into()]);
+        let publish = loader.finish(0);
+        assert_eq!(publish.len(), 1);
+        assert_eq!(publish[0].uuid, ALICE);
+        assert_eq!(publish[0].resolved.primary_group, "mod");
+        assert_eq!(publish[0].resolved.weight, 5);
+        assert_eq!(publish[0].resolved.get("meetups.staff"), Some(true));
+        assert!(!loader.busy());
+    }
+
+    #[test]
+    fn unchanged_refresh_publishes_nothing() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, parse_user(&[user("a.b", 1)]));
+        assert_eq!(loader.finish(0).len(), 1);
+
+        loader.refresh(&[ALICE.to_string()]);
+        loader.owed();
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, parse_user(&[user("a.b", 1)]));
+        assert!(loader.finish(0).is_empty(), "the same resolution is not re-sent");
+
+        loader.refresh(&[ALICE.to_string()]);
+        loader.owed();
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, parse_user(&[user("a.b", 0)]));
+        assert_eq!(loader.finish(0).len(), 1, "a changed verdict is published");
+    }
+
+    #[test]
+    fn a_refused_query_is_owed_again_and_a_failed_one_drops_the_job() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        let owed = loader.owed();
+        for work in &owed {
+            loader.requeue(work);
+        }
+        assert_eq!(loader.owed(), owed, "requeued work is handed out again");
+
+        loader.failed(&Work::Player(ALICE.into()));
+        assert!(!loader.busy() || loader.owed().is_empty());
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_user(ALICE, Vec::new());
+        assert!(loader.finish(0).is_empty(), "the failed job published nothing");
+    }
+
+    fn scoped_user(permission: &str, value: i64, world: &str) -> Vec<Cell> {
+        let mut row = user(permission, value);
+        row[3] = Cell::Text(world.into());
+        row
+    }
+
+    /// R6-79 end to end: the loaded rows are re-resolved in place when the player's world changes, so a
+    /// world-scoped deny flips on and off with the player's world and no query is owed for it.
+    #[test]
+    fn a_world_change_re_resolves_from_the_cached_rows() {
+        let mut loader = Loader::new("meetups");
+        let ctx = |world: &str, dim: &str| vec![(ALICE.to_string(), world.to_string(), dim.to_string(), "survival".to_string())];
+        loader.set_contexts(ctx("world", "normal"));
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_player(ALICE, None);
+        loader.got_user(
+            ALICE,
+            parse_user(&[user("fly", 1), scoped_user("fly", 0, "world_nether"), scoped_user("hell", 1, "world_nether")]),
+        );
+        let first = loader.finish(0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].resolved.get("fly"), Some(true));
+        assert_eq!(first[0].resolved.get("hell"), None);
+
+        assert!(loader.rewarm(0).is_empty(), "same context: nothing to do");
+        loader.set_contexts(ctx("world_nether", "nether"));
+        let moved = loader.rewarm(0);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].resolved.get("fly"), Some(false), "the nether deny applies now");
+        assert_eq!(moved[0].resolved.get("hell"), Some(true));
+        assert!(loader.owed().is_empty(), "no query for a context change");
+        assert!(loader.rewarm(0).is_empty(), "and it is not published twice");
+
+        loader.set_contexts(ctx("world", "normal"));
+        let back = loader.rewarm(0);
+        assert_eq!(back[0].resolved.get("fly"), Some(true));
+        assert_eq!(back[0].resolved.get("hell"), None);
+    }
+
+    /// Only groups listed in `luckperms_groups` plus `default` are loaded: rows left behind by a deleted group do
+    /// not make it loaded, a listed group with no rows is an empty holder, and the table waits for both queries.
+    #[test]
+    fn only_listed_groups_and_default_are_loaded() {
+        let mut loader = Loader::new("meetups");
+        loader.got_groups(parse_groups(&[group("old", "a.b", 1), group("vip", "c.d", 1)]));
+        assert!(loader.groups.is_none(), "the permission rows alone are not the table");
+        loader.got_group_names(vec!["vip".into(), "Empty".into()]);
+        let table = loader.groups.as_ref().expect("both halves are in");
+        let mut names: Vec<&str> = table.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["default", "empty", "vip"]);
+        assert_eq!(table["vip"].len(), 1);
+    }
+
+    /// Resolve ALICE (group `vip`, stored primary `vip`) against the group table the loader holds.
+    fn alice_publish(loader: &mut Loader) -> Option<Resolved> {
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_player(ALICE, Some("vip".into()));
+        loader.got_user(ALICE, parse_user(&[user("group.vip", 1)]));
+        loader.finish(0).into_iter().next().map(|p| p.resolved)
+    }
+
+    /// A refused or failed `luckperms_groups` query must not leave every player unresolved: the table falls back to the
+    /// groups of the permission rows plus `default`, and the operator is told ghost filtering is off.
+    #[test]
+    fn a_failed_group_list_still_resolves_players() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(parse_groups(&[group("vip", "from.vip", 1)]));
+        loader.failed(&Work::GroupNames);
+        let resolved = alice_publish(&mut loader).expect("resolved without the group list");
+        assert_eq!(resolved.get("from.vip"), Some(true));
+        assert_eq!(loader.take_notes().len(), 1, "one error note");
+        assert!(loader.take_notes().is_empty());
+    }
+
+    /// The failure may come before the rows do; and the next cycle's answer switches filtering on.
+    #[test]
+    fn the_group_list_answering_later_switches_ghost_filtering_on() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.failed(&Work::GroupNames);
+        assert!(loader.groups.is_none(), "nothing to build from yet");
+        let rows = || parse_groups(&[group("ghost", "weight.50", 1), group("vip", "weight.5", 1), group("vip", "from.vip", 1)]);
+        loader.got_groups(rows());
+        // Fallback: the ghost has rows, so it counts as loaded and its weight makes it the published primary.
+        loader.got_player(ALICE, Some("vip".into()));
+        loader.got_user(ALICE, parse_user(&[user("group.vip", 1), user("group.ghost", 1)]));
+        assert_eq!(loader.finish(0)[0].resolved.primary_group, "ghost");
+
+        loader.refresh(&[ALICE.to_string()]);
+        loader.owed();
+        loader.got_groups(rows());
+        loader.got_group_names(vec!["vip".into()]);
+        loader.got_player(ALICE, Some("vip".into()));
+        loader.got_user(ALICE, parse_user(&[user("group.vip", 1), user("group.ghost", 1)]));
+        assert_eq!(loader.finish(0)[0].resolved.primary_group, "vip", "the ghost is skipped now");
+    }
+
+    /// A table is swapped in only when both halves of one cycle are here: a group created between cycles (`/lp
+    /// creategroup`) is loaded after one full refresh, and a failed list on a refresh keeps the previous complete
+    /// table instead of mixing stale names with fresh rows.
+    #[test]
+    fn the_table_swaps_in_per_cycle() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(parse_groups(&[group("vip", "a.b", 1)]));
+        loader.got_group_names(vec!["vip".into()]);
+        let keys = |l: &Loader| {
+            let mut k: Vec<String> = l.groups.as_ref().expect("a table").keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&loader), ["default", "vip"]);
+
+        // Cycle 2: `newg` was created; its rows arrive first. The old table stays until the list answers.
+        loader.refresh(&[]);
+        loader.owed();
+        loader.got_groups(parse_groups(&[group("vip", "a.b", 1), group("newg", "c.d", 1)]));
+        assert_eq!(keys(&loader), ["default", "vip"], "half a cycle does not change the table");
+        loader.got_group_names(vec!["vip".into(), "newg".into()]);
+        assert_eq!(keys(&loader), ["default", "newg", "vip"], "one full refresh loads the new group");
+
+        // Cycle 3: the list fails. The complete table of cycle 2 stays, with its own rows.
+        loader.refresh(&[]);
+        loader.owed();
+        loader.got_groups(parse_groups(&[group("vip", "a.b", 1), group("other", "e.f", 1)]));
+        loader.failed(&Work::GroupNames);
+        assert_eq!(keys(&loader), ["default", "newg", "vip"], "no fresh rows mixed with stale names");
+        assert!(loader.take_notes().is_empty(), "filtering was on, so there is nothing to warn about");
+    }
+
+    fn table_keys(loader: &Loader) -> Option<Vec<String>> {
+        loader.groups.as_ref().map(|t| {
+            let mut keys: Vec<String> = t.keys().cloned().collect();
+            keys.sort();
+            keys
+        })
+    }
+
+    /// The fallback table is rebuilt from every cycle's rows (not frozen at the first), and warns once.
+    #[test]
+    fn a_fallback_table_follows_each_cycles_rows() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(parse_groups(&[group("a1", "x.y", 1)]));
+        loader.failed(&Work::GroupNames);
+        assert_eq!(table_keys(&loader).unwrap(), ["a1", "default"]);
+        assert_eq!(loader.take_notes().len(), 1);
+
+        loader.refresh(&[]);
+        loader.owed();
+        loader.got_groups(parse_groups(&[group("b1", "x.y", 1)]));
+        loader.failed(&Work::GroupNames);
+        assert_eq!(table_keys(&loader).unwrap(), ["b1", "default"], "cycle 2's rows, not cycle 1's");
+        assert!(loader.take_notes().is_empty(), "one warning, not one per cycle");
+    }
+
+    /// `refresh()` starts a clean cycle: halves, and a failure flag, left over from the last one never reach it.
+    #[test]
+    fn refresh_drops_the_halves_and_the_failure_of_the_previous_cycle() {
+        let rows = || parse_groups(&[group("vip", "x.y", 1)]);
+        // Stale names (the rows never came) are not paired with the next cycle's rows.
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_group_names(vec!["vip".into()]);
+        loader.refresh(&[]);
+        loader.got_groups(rows());
+        assert!(loader.groups.is_none(), "stale names built a table");
+        // Stale rows (the list never came) are not paired with the next cycle's names.
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(rows());
+        loader.refresh(&[]);
+        loader.got_group_names(vec!["vip".into()]);
+        assert!(loader.groups.is_none(), "stale rows built a table");
+        // A failure from the last cycle is not this cycle's: rows alone wait for the list.
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.failed(&Work::GroupNames);
+        loader.refresh(&[]);
+        loader.got_groups(rows());
+        assert!(loader.groups.is_none(), "a stale failure flag forced the fallback");
+        loader.got_group_names(vec!["vip".into()]);
+        assert_eq!(table_keys(&loader).unwrap(), ["default", "vip"]);
+    }
+
+    /// The list fails before the rows arrive, in two cycles in a row: each still builds its fallback from the rows.
+    #[test]
+    fn a_list_failing_before_the_rows_arrive_still_falls_back_each_cycle() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.failed(&Work::GroupNames);
+        assert!(loader.groups.is_none(), "no rows yet");
+        loader.got_groups(parse_groups(&[group("a1", "x.y", 1)]));
+        assert_eq!(table_keys(&loader).unwrap(), ["a1", "default"]);
+
+        loader.refresh(&[]);
+        loader.owed();
+        loader.failed(&Work::GroupNames);
+        loader.got_groups(parse_groups(&[group("b1", "x.y", 1)]));
+        assert_eq!(table_keys(&loader).unwrap(), ["b1", "default"]);
+    }
+
+    #[test]
+    fn forget_drops_the_job_and_its_last_publish() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, Vec::new());
+        assert_eq!(loader.finish(0).len(), 1);
+        loader.forget(ALICE);
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, Vec::new());
+        assert_eq!(loader.finish(0).len(), 1, "a rejoin publishes again");
+    }
+}

@@ -1,0 +1,20 @@
+package beichenmc:plugin@0.14.0;
+
+/// Plugin logging, routed to the server log tagged with the plugin name,
+/// and the `events.jsonl` observability sink.
+interface log {
+    enum level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    /// `logger.info/warn` sink — "[<Plugin>] …" lines.
+    log: func(level: level, message: string);
+
+    /// Append an event to `events.jsonl` (`EventLog.log`); `payload` is a
+    /// JSON text object.
+    log-event: func(kind: string, payload: string);
+}

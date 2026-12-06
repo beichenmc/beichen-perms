@@ -1,0 +1,32 @@
+package beichenmc:plugin@0.14.0;
+
+/// Spectator-side staff surface: the reduced-F3 debug feed. The InvSee++ view a
+/// spectator's camera change opens is `plugins/lib/invsee` (`open_spectator`), not a host call.
+interface spectator {
+    use types.{player-id};
+
+    /// Resend the player's debug-information entity event — the forced
+    /// reconcile `SpectatorDebugInfoService.forceReconcileNextTick` queues for
+    /// the next tick (`SpectatorDebugInfoService.java:71-80`), which
+    /// `SpectatorDebugInfoListener.onRespawn`/`onWorldChange` trigger on a
+    /// dimension change (`mode_impl.rs:3319`).
+    ///
+    /// `reduced` is the roster bit only the guest can supply —
+    /// `shouldRestrictSpectator` (`:60-66`): gamemode SPECTATOR, a name in
+    /// `Game.getSpectators()`, and not op/host. The host ORs in the one bit it
+    /// owns, the `reduced_debug_info` game rule (`DebugInfoPort.isWorldReduced`,
+    /// `:120-127`), sends `CliententityEvent` 22 (`REDUCED_DEBUG_INFO`) when
+    /// either bit is set and 23 (`FULL_DEBUG_INFO`) otherwise, exactly the
+    /// `ProtocolLibDebugInfoAdapter` packet (`:26-45`,
+    /// `force_reduced_debug` in `crates/server/src/plugins/api/spectator.rs`), and returns
+    /// whether the player was online.
+    ///
+    /// The packet goes out at the call rather than one tick later: the host
+    /// already holds every input (the rule, the guest's roster bit) and the
+    /// client applies the same two-state flag whenever it arrives. A guest that
+    /// calls this on every dimension change therefore matches the compiled
+    /// cadence (one reconcile per change) and always leaves the client on its
+    /// current state, with one redundant `FULL_DEBUG_INFO` for a player who was
+    /// never restricted.
+    force-next-debug-tick: func(player: player-id, reduced: bool) -> bool;
+}

@@ -1,0 +1,47 @@
+package beichenmc:plugin@0.14.0;
+
+/// Parameterized SQL against the database connection the server operator
+/// configured for this plugin. The plugin's manifest names the connection
+/// (`[db] allow = true`, `connection = "<name>"`); the connection's URL is
+/// read by the host from `[db.<name>] url_file` and never reaches the guest.
+/// Statements run off the tick thread; each result comes back through
+/// `take-results` on the tick thread.
+interface db {
+    /// One bound parameter or one result cell. A boolean column arrives as
+    /// `int` 0 or 1.
+    variant db-value {
+        null,
+        int(s64),
+        real(f64),
+        text(string),
+        bytes(list<u8>),
+    }
+
+    /// The outcome of one `query`.
+    variant db-outcome {
+        /// The result set's rows, cells in the SELECT's column order. Empty
+        /// for a statement without a result set.
+        rows(list<list<db-value>>),
+        /// A failure: the connection could not be reached, the statement
+        /// failed, the query timed out, or the result exceeded the bounds.
+        error(string),
+    }
+
+    /// One finished query, reported once by `take-results`.
+    record db-result {
+        request-id: u64,
+        outcome: db-outcome,
+    }
+
+    /// Queue one statement. `sql` is a single statement with one `?`
+    /// placeholder per `params` entry; the host binds the values and never
+    /// splices them into the text. `Ok` is the request id the result will
+    /// carry; `Err` is a refusal before anything is queued: no connection
+    /// granted or configured, `sql` or a parameter over its size bound, too
+    /// many parameters, or `too many queries in flight` (results not yet
+    /// taken count as in flight).
+    query: func(sql: string, params: list<db-value>) -> result<u64, string>;
+
+    /// The results finished since the last call, each exactly once.
+    take-results: func() -> list<db-result>;
+}

@@ -1,0 +1,140 @@
+package beichenmc:plugin@0.14.0;
+
+/// Scoreboard/team/tablist control plus per-player health objectives.
+interface scoreboard {
+    use types.{health-display-spec, player-id, sidebar-spec, tab-list-spec, team-op, text};
+
+    /// Which display slot an objective targets (0.2 `display-slot`).
+    enum display-slot {
+        %list,
+        sidebar,
+        below-name,
+    }
+
+    /// Apply a batch of scoreboard-team mutations (create/prefix/ff/members).
+    apply-team-ops: func(ops: list<team-op>);
+
+    /// Sidebar objective contents.
+    set-sidebar: func(spec: sidebar-spec);
+
+    /// Per-player tablist name override (anonymous-name scenario, team
+    /// colors); none restores the profile name.
+    set-tablist-name: func(player: player-id, name: option<text>);
+
+    /// Tab-list header/footer. Broadcast only when the pair differs from
+    /// the last one sent (diff-before-send).
+    set-tab-list: func(spec: tab-list-spec);
+
+    /// Header/footer to one player (join refresh; not diffed).
+    send-tab-list: func(player: player-id, spec: tab-list-spec);
+
+    /// Health objectives on the main scoreboard (`HealthDisplay.apply`).
+    set-health-display: func(spec: health-display-spec);
+
+    /// A player's health score — `ceil(health + absorption)`; none removes
+    /// the player's entries.
+    set-health-score: func(player: player-id, score: option<s32>);
+
+    /// LuckPerms prefix of a player (`getPrefix`, Vault fallback); none
+    /// when the player has no permission snapshot or no prefix.
+    rank-prefix: func(player: player-id) -> option<string>;
+
+    /// R-NEW-WSG7 — LuckPerms suffix of a player (`getSuffix`), the companion
+    /// of `rank-prefix`: the compiled UHC `chat_name` wraps the identity in
+    /// both (`ChatListener.formatGlobalChat`: prefix + identity + suffix).
+    /// None when the player has no permission snapshot or no suffix.
+    rank-suffix: func(player: player-id) -> option<string>;
+
+    /// A scoreboard team as `PlayerTeam` answers it: the name, the legacy prefix
+    /// and suffix, and the `§<code>` colour (`Entity.getTeam`).
+    record team-info {
+        name: string,
+        prefix: string,
+        suffix: string,
+        color: option<char>,
+    }
+
+    /// The scoreboard team `player` is on, none when on no team or offline.
+    player-team: func(player: player-id) -> option<team-info>;
+
+    /// Create or replace an objective shown to `player` (0.2
+    /// `scoreboard.set-objective`).
+    set-objective: func(player: player-id, objective: string, title: text, display: display-slot);
+
+    /// Set one entry's score inside `objective` for `player` (0.2
+    /// `scoreboard.set-score`).
+    set-score: func(player: player-id, objective: string, entry: string, score: s32);
+
+    /// Remove an objective (all displays) for `player` (0.2
+    /// `scoreboard.clear`).
+    clear: func(player: player-id, objective: string);
+
+    /// One sidebar row with an optional right-aligned value column: the UHC
+    /// board's `SidebarRow` (`UhcBoard.Line`, `:556-569`). `text` is the row's
+    /// custom name (`Score.customName`); `value` is a text component sent as
+    /// `NumberFormat.fixed`, which the client right-aligns (`none` keeps the
+    /// objective's blank format).
+    record sidebar-value-line {
+        text: text,
+        value: option<text>,
+    }
+
+    /// A fixed-slot sidebar page: the UHC `SidebarLayout`. Slot `i` is
+    /// `rows[i]`, top to bottom, scored `len - 1 - i` so the top row sorts
+    /// first. A `none` slot is an ABSENT row: its entry is removed
+    /// (`Score.resetScore`) rather than painted blank, so no other entry
+    /// changes score (`UhcBoard` `:262-268`, `:590-604`, 2.3.117-B).
+    record sidebar-value-spec {
+        objective: string,
+        title: text,
+        rows: list<option<sidebar-value-line>>,
+    }
+
+    /// Sidebar objective with per-row value columns (`UhcBoard.applyLine`).
+    /// Diffed per slot against the page last sent: only changed rows are
+    /// re-sent and a joiner gets the current page. Shares the single sidebar
+    /// objective with `set-sidebar`, whose rows are the `value: none` case.
+    set-sidebar-values: func(spec: sidebar-value-spec);
+
+    /// The same fixed-slot page as `set-sidebar-values`, shown on ONE player's
+    /// own board (`UhcBoard.personalBoards`, `UhcBoard.java:262-268`,
+    /// `:590-604`). The page is diffed against what that player's client
+    /// shows: the shared page while the player has no personal one, else the
+    /// personal page sent last. A later `set-sidebar-values` (the shared page)
+    /// replaces every personal page with itself, as in the compiled UHC board.
+    /// An unknown player is a no-op.
+    set-player-sidebar-values: func(player: player-id, spec: sidebar-value-spec);
+}
+
+/// Per-player boss bars; `id` is a plugin-chosen string key so a plugin can
+/// stack/refresh its own bars (0.2 `bossbar`, carried).
+interface bossbar {
+    use types.{player-id, text};
+
+    enum color {
+        pink,
+        blue,
+        red,
+        green,
+        yellow,
+        purple,
+        white,
+    }
+
+    enum style {
+        solid,
+        segmented-6,
+        segmented-10,
+        segmented-12,
+        segmented-20,
+    }
+
+    show: func(player: player-id, id: string, title: text,
+        color: color, style: style, progress: f32);
+
+    /// Patch title and/or progress of an existing bar.
+    update: func(player: player-id, id: string, title: option<text>,
+        progress: option<f32>);
+
+    hide: func(player: player-id, id: string);
+}

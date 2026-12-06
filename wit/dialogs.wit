@@ -1,0 +1,226 @@
+package beichenmc:plugin@0.14.0;
+
+/// Dialogs — Paper's `Dialog` API (`io.papermc.paper.dialog.Dialog`, the
+/// `minecraft:dialog` registry entry rendered by `ClientboundShowDialogPacket`)
+/// and the click that comes back (`ServerboundCustomClickActionPacket`).
+///
+/// The wire model is `mc_protocol::dialog::Dialog`
+/// (`crates/protocol/src/dialog.rs`), which the compiled UHC mode drives
+/// through `ui::build_dialog`; this interface is the guest face of the same
+/// packets. Every field of that model has a WIT form except a dialog holder
+/// that nests another dialog inline (`DialogHolder::Inline`,
+/// `DialogHolderSet::Inline`, `DialogAction::ShowDialog`): WIT has no recursive
+/// types, so those are refused by the guest and never sent.
+interface dialogs {
+    use types.{item-stack, player-id, text};
+
+    /// One option of a `single-option` input (`SingleOptionInput.Entry`).
+    record single-option-entry {
+        /// The value the client submits for this option.
+        id: string,
+        /// Shown label; none shows the id.
+        display: option<text>,
+        /// Pre-selected.
+        initial: bool,
+    }
+
+    /// `BooleanInput` (`DialogInput.bool`). The submitted value is `on-true`
+    /// or `on-false` (`"true"`/`"false"` by default).
+    record toggle-input {
+        key: string,
+        label: text,
+        initial: bool,
+        on-true: string,
+        on-false: string,
+    }
+
+    /// `TextInput` (`DialogInput.text`). `multiline` is `(max-lines, height)`
+    /// when the field may hold several lines; none is a single line.
+    record text-input {
+        key: string,
+        label: text,
+        label-visible: bool,
+        width: s32,
+        initial: string,
+        max-length: s32,
+        multiline: option<tuple<option<s32>, option<s32>>>,
+    }
+
+    /// `SingleOptionInput` (`DialogInput.singleOption`).
+    record single-option-input {
+        key: string,
+        label: text,
+        label-visible: bool,
+        width: s32,
+        options: list<single-option-entry>,
+    }
+
+    /// `NumberRangeInput` (`DialogInput.numberRange`). `label-format` is the
+    /// translation key the value is shown with (`options.generic_value`).
+    record number-range-input {
+        key: string,
+        label: text,
+        label-format: string,
+        width: s32,
+        start: f32,
+        end: f32,
+        initial: option<f32>,
+        step: option<f32>,
+    }
+
+    /// `DialogInput` kinds (`dialog.rs` `InputControl`). Every input carries
+    /// the `key` the client submits its value under; the response comes back
+    /// as `(key, value)` pairs in `dialog-response`. An empty key is replaced
+    /// by a positional one ("input", "input1", …) so two inputs never collide.
+    variant dialog-input {
+        toggle(toggle-input),
+        text(text-input),
+        single-option(single-option-input),
+        number-range(number-range-input),
+    }
+
+    /// `PlainMessage` — one paragraph of text with its wrap width.
+    record plain-message {
+        contents: text,
+        width: s32,
+    }
+
+    /// `ItemBody` — an item drawn in the body. `item` is one stack (the
+    /// `item-stack` encoding); a stack with no components is the only form the
+    /// host can build from it.
+    record item-body {
+        item: item-stack,
+        description: option<plain-message>,
+        show-decorations: bool,
+        show-tooltip: bool,
+        width: s32,
+        height: s32,
+    }
+
+    /// `DialogBody` kinds: a paragraph or an item.
+    variant dialog-body {
+        plain(plain-message),
+        item(item-body),
+    }
+
+    /// `DialogAction` — what a button does when clicked. Only the non-recursive
+    /// actions have a WIT form.
+    variant dialog-action {
+        /// `minecraft:custom` with no payload: the id comes back in
+        /// `dialog-response`.
+        custom(string),
+        /// `minecraft:dynamic/custom` with empty additions: the client merges
+        /// the dialog's inputs into the click, and they come back in
+        /// `dialog-response` under their keys.
+        dynamic-custom(string),
+        /// `minecraft:open_url`.
+        open-url(string),
+        /// `minecraft:run_command`.
+        run-command(string),
+        /// `minecraft:suggest_command`.
+        suggest-command(string),
+        /// `minecraft:change_page` (a positive page number).
+        change-page(s32),
+        /// `minecraft:copy_to_clipboard`.
+        copy-to-clipboard(string),
+        /// `minecraft:dynamic/run_command` — a command template.
+        dynamic-run-command(string),
+    }
+
+    /// One button: its label, an optional tooltip, its width and its action.
+    /// A button with no action sends nothing when clicked.
+    record dialog-button {
+        label: text,
+        width: s32,
+        tooltip: option<text>,
+        action: option<dialog-action>,
+    }
+
+    /// `CommonDialogData` — the fields every dialog shape carries.
+    record dialog-common {
+        title: text,
+        /// Title of the external (Escape-less) view; none uses `title`.
+        external-title: option<text>,
+        /// `can_close_with_escape`.
+        can-close-with-escape: bool,
+        /// `pause`: the game is paused while the dialog is open.
+        pause: bool,
+        /// What the client does after a button click (`DialogAfterAction`).
+        after-action: after-action,
+        body: list<dialog-body>,
+        inputs: list<dialog-input>,
+    }
+
+    /// The `DialogAfterAction` the client applies after a button click.
+    enum after-action {
+        close,
+        /// Leave the screen up (the server re-shows to refresh).
+        none,
+        wait-for-response,
+    }
+
+    /// A `notice` dialog — body text plus one optional action button (the
+    /// vanilla default is a "OK" button with no action when absent).
+    record notice-dialog {
+        common: dialog-common,
+        action: option<dialog-button>,
+    }
+
+    /// A `multi_action` dialog — a grid of buttons, `columns` per row.
+    record multi-action-dialog {
+        common: dialog-common,
+        buttons: list<dialog-button>,
+        /// The explicit exit button; none leaves closing to escape or the
+        /// after-action.
+        exit-action: option<dialog-button>,
+        columns: s32,
+    }
+
+    /// A `confirmation` dialog — a yes/no pair.
+    record confirmation-dialog {
+        common: dialog-common,
+        yes: dialog-button,
+        no: dialog-button,
+    }
+
+    /// The servers a `server_links` dialog lists (the server's configured
+    /// links), with its layout.
+    record server-links-dialog {
+        common: dialog-common,
+        exit-action: option<dialog-button>,
+        columns: s32,
+        button-width: s32,
+    }
+
+    /// The dialogs a `dialog_list` dialog lists by registry reference.
+    variant dialog-holder-set {
+        /// A dialog tag, `#namespace:tag`, written without the `#`.
+        tag(string),
+        /// Dialog registry ids, `namespace:path`.
+        ids(list<string>),
+    }
+
+    /// A `dialog_list` dialog — buttons that open other dialogs.
+    record dialog-list-dialog {
+        common: dialog-common,
+        dialogs: dialog-holder-set,
+        exit-action: option<dialog-button>,
+        columns: s32,
+        button-width: s32,
+    }
+
+    /// Which dialog shape to show.
+    variant dialog {
+        notice(notice-dialog),
+        multi-action(multi-action-dialog),
+        confirmation(confirmation-dialog),
+        server-links(server-links-dialog),
+        dialog-list(dialog-list-dialog),
+    }
+
+    /// `player.showDialog(dialog)` — `ServerPlayer.openDialog`.
+    show: func(player: player-id, dialog: dialog);
+
+    /// `player.closeDialog()` — `ClientboundClearDialogPacket`.
+    clear: func(player: player-id);
+}

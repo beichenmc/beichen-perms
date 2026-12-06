@@ -1,0 +1,14 @@
+# perms: SQL permission resolver guest (reads luckperms_* tables via db.query).
+# Config: plugins/perms/config.yml (`server-context`, `refresh-secs`, `primary-group-calculation`; absent =
+# `global`, 30 s, `parents-by-weight`).
+#
+# The database is the operator's `[db.luckperms]` section in server.toml: its `url_file` holds the
+# mysql:// URL. The guest reads only the luckperms_* tables through `db.query` and never sees the URL.
+# Grant the database user SELECT on those tables and nothing else.
+
+[db]
+allow = true
+connection = "luckperms"
+
+[server]
+allow-permission-snapshots = true

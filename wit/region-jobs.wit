@@ -1,0 +1,127 @@
+package beichenmc:plugin@0.14.0;
+
+/// Paced bulk block writes: the host's job engine (the FAWE-lite queue behind WorldEdit) as a
+/// WIT API. A submitted job's writes run across server ticks under the host's per-tick budget
+/// (`[region_jobs] blocks_per_tick`, and a measured time budget of about 10 ms per tick), so a
+/// million-block job takes many ticks and never stalls one. These writes do not draw on the
+/// 4,096-writes-per-tick budget of `world.set-block` and `world.fill`.
+///
+/// Every write goes through the normal `Level.setBlock` path with the job's flags: client update,
+/// no block-entity side effects and no shape cascade, so no neighbour updates run and the touched
+/// set is exactly the written set. Undo restores exact states. Light settles in the tick's light
+/// flush. A finished or cancelled job reports `events.region-job-finished`.
+interface region-jobs {
+    use types.{block-pos, block-state, player-id, world-id};
+
+    /// A job's kind, as `job-progress` and `region-job-finished-event` name it.
+    enum job-kind {
+        fill,
+        replace,
+        set-blocks,
+        copy,
+        cut,
+        paste,
+        undo,
+        redo,
+    }
+
+    /// One weighted state of a pattern (`60%stone,40%andesite`). Weights need not sum to 100.
+    /// Each cell draws from the job's seeded rng, so one job's result is reproducible.
+    record weighted-state {
+        weight: f64,
+        state: block-state,
+    }
+
+    /// `//set`: every cell of the inclusive box `min..=max` takes one state drawn from `pattern`
+    /// (a single entry never draws).
+    record fill-op {
+        min: block-pos,
+        max: block-pos,
+        pattern: list<weighted-state>,
+    }
+
+    /// `//replace`: every cell of `min..=max` whose state matches `mask` takes a state drawn from
+    /// `pattern`. A mask entry is a block state: one without properties matches the block type,
+    /// and listed properties narrow the match.
+    record replace-op {
+        min: block-pos,
+        max: block-pos,
+        mask: list<block-state>,
+        pattern: list<weighted-state>,
+    }
+
+    /// `//copy` and `//cut`: capture the inclusive box `min..=max` into the owner's clipboard. The
+    /// clipboard's offset is `min - origin`. `cut` also sets each non-air cell to air.
+    record copy-op {
+        min: block-pos,
+        max: block-pos,
+        origin: block-pos,
+        cut: bool,
+    }
+
+    /// `//paste`: the owner's clipboard, its cell (0,0,0) written at `at + offset`. `skip-air`
+    /// leaves air cells alone (`//paste -a`).
+    record paste-op {
+        at: block-pos,
+        skip-air: bool,
+    }
+
+    /// The job's work. `set-blocks` writes each (pos, state) pair in list order.
+    variant region-op {
+        fill(fill-op),
+        replace(replace-op),
+        set-blocks(list<tuple<block-pos, block-state>>),
+        copy(copy-op),
+        paste(paste-op),
+        /// Revert the owner's newest edit; the owner's redo stack takes it.
+        undo,
+        /// Re-apply the owner's newest undone edit.
+        redo,
+    }
+
+    /// A clipboard in the schematic shape: a palette of block states and one palette index per
+    /// cell, in Sponge cell order (x fastest, then z, then y; cell `(x, y, z)` at
+    /// `x + z*width + y*width*length`). `offset` is the vector from the copy origin to cell
+    /// (0,0,0). A block entity's position is relative to the minimum corner, and its bytes are its
+    /// tag (with `id`, without x/y/z) as a named binary NBT compound.
+    record clipboard-volume {
+        width: s32,
+        height: s32,
+        length: s32,
+        offset: block-pos,
+        palette: list<block-state>,
+        cells: list<u16>,
+        block-entities: list<tuple<block-pos, list<u8>>>,
+    }
+
+    /// Queue `op` for `owner` in `%world` and return its job id. Err (nothing queued) for an
+    /// unknown world, an invalid block state, a box or clipboard larger than the host's cap, an
+    /// empty clipboard for `paste`, or nothing to undo or redo.
+    submit: func(owner: player-id, %world: world-id, op: region-op) -> result<u64, string>;
+
+    /// Progress of a queued or running job. None once the job has finished or been cancelled (its
+    /// `region-job-finished` event carries the outcome), and for an unknown id.
+    record job-progress {
+        kind: job-kind,
+        done: u64,
+        total: u64,
+    }
+
+    job-status: func(job: u64) -> option<job-progress>;
+
+    /// Cancel a queued or running job. The writes it already made stay (undo still reverts them),
+    /// its chunk pins are released, and `region-job-finished` reports `cancelled`. False when the
+    /// job is not queued.
+    cancel-job: func(job: u64) -> bool;
+
+    /// The owner's clipboard, or none when nothing was copied.
+    get-clipboard: func(owner: player-id) -> option<clipboard-volume>;
+
+    /// Replace the owner's clipboard. Err for a palette of more than 65,536 states, a cell count
+    /// that does not match the box, an unknown state, or a block entity outside the box.
+    set-clipboard: func(owner: player-id, clip: clipboard-volume) -> result<_, string>;
+
+    /// Rotate the owner's clipboard by `quarter-turns` (1 to 3) clockwise about +Y (`//rotate`).
+    /// Err when nothing was copied or the turn count is out of range.
+    rotate-clipboard: func(owner: player-id, quarter-turns: u8) -> result<_, string>;
+}
