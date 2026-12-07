@@ -50,6 +50,9 @@ struct State {
     context_task: u32,
     /// The one-tick poll that submits and takes queries; `Some` while one is scheduled.
     poll_task: Option<u32>,
+    /// Set once the host refuses queries because `[db.<name>]` is not configured in `server.toml`.
+    /// Prevents per-join/per-tick log spam and cancels background timers cleanly until reload.
+    db_unconfigured: bool,
 }
 
 impl State {
@@ -60,6 +63,7 @@ impl State {
             refresh_task: 0,
             context_task: 0,
             poll_task: None,
+            db_unconfigured: false,
         }
     }
 }
@@ -135,6 +139,9 @@ fn refresh() {
 /// Submit the owed queries, take the finished ones, publish the changed resolutions, and keep
 /// one poll tick scheduled while work is still pending.
 fn pump() {
+    if with_state(|s| s.db_unconfigured) {
+        return;
+    }
     let owed = with_state(|s| s.loader.owed());
     for (i, work) in owed.iter().enumerate() {
         let (sql, params) = statement(work);
@@ -150,6 +157,29 @@ fn pump() {
                     }
                 });
                 break;
+            }
+            Err(e) if e.contains("not configured") => {
+                let (refresh_id, context_id, already_warned) = with_state(|s| {
+                    let was = s.db_unconfigured;
+                    s.db_unconfigured = true;
+                    for remaining in &owed[i..] {
+                        s.loader.failed(remaining);
+                    }
+                    (s.refresh_task, s.context_task, was)
+                });
+                if !already_warned {
+                    if refresh_id != 0 {
+                        scheduler::cancel_task(refresh_id);
+                    }
+                    if context_id != 0 {
+                        scheduler::cancel_task(context_id);
+                    }
+                    log::log(
+                        log::Level::Warn,
+                        &format!("perms: {e}; staying idle until [db.*] is configured and plugin is reloaded"),
+                    );
+                }
+                return;
             }
             Err(e) => {
                 log::log(log::Level::Warn, &format!("perms: {} refused: {e}", describe(work)));
