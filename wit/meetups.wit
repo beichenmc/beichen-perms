@@ -1,6 +1,6 @@
 package beichenmc:plugin@0.14.0;
 
-/// `MeetupsHost` methods with no Bukkit/Paper analogue: the arena block
+/// Arena/match helper methods with no Bukkit/Paper analogue: the arena block
 /// journal and the tick-watchdog probes. Only the Meetups guest uses them;
 /// chunk pins and the seeded RNG stay in `extras` (base).
 interface meetups {

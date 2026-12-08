@@ -61,13 +61,10 @@ interface recipes {
     /// recipe the plugin registered (a round teardown). Returns the count.
     clear: func() -> u32;
 
-    // --- R-NEW-WasmSuiteMisc: `RecipeManager.removeRecipe` on a VANILLA key ---
+    // --- Vanilla recipe visibility toggle ------------------------------------
     //
-    // `DeathLocatorScen.java:33-36` calls
-    // `Bukkit.removeRecipe(NamespacedKey.minecraft("recovery_compass"))` and
-    // `:57` re-adds the removed vanilla recipe from the copy it kept. There is
-    // no WIT call for a vanilla table entry today, so the guest could neither
-    // hide the vanilla craft nor restore it.
+    // Allows plugins to hide a vanilla recipe (e.g. `minecraft:recovery_compass`)
+    // and restore it later without rebuilding the server recipe table.
 
     /// `Bukkit.removeRecipe(NamespacedKey)` for a VANILLA recipe id — the id
     /// stops matching in `find_crafting` and leaves the recipe book
@@ -75,9 +72,8 @@ interface recipes {
     /// already hidden is a no-op. Returns whether any caller now hides it.
     disable-vanilla: func(id: string) -> bool;
 
-    /// The restore half: `Bukkit.addRecipe(original)` after a
-    /// `removeRecipe` (`DeathLocatorScen.java:55-62`,
-    /// `beichen_menu::recipes::enable_vanilla`). Returns whether the id was
+    /// The restore half: `Bukkit.addRecipe(original)` after a `removeRecipe`
+    /// (`beichen_menu::recipes::enable_vanilla`). Returns whether the id was
     /// hidden before the call.
     enable-vanilla: func(id: string) -> bool;
 }

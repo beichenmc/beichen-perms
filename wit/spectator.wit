@@ -7,18 +7,17 @@ interface spectator {
 
     /// Resend the player's debug-information entity event — the forced
     /// reconcile `SpectatorDebugInfoService.forceReconcileNextTick` queues for
-    /// the next tick (`SpectatorDebugInfoService.java:71-80`), which
+    /// the next tick, which
     /// `SpectatorDebugInfoListener.onRespawn`/`onWorldChange` trigger on a
     /// dimension change (`mode_impl.rs:3319`).
     ///
     /// `reduced` is the roster bit only the guest can supply —
-    /// `shouldRestrictSpectator` (`:60-66`): gamemode SPECTATOR, a name in
+    /// `shouldRestrictSpectator`: gamemode SPECTATOR, a name in
     /// `Game.getSpectators()`, and not op/host. The host ORs in the one bit it
-    /// owns, the `reduced_debug_info` game rule (`DebugInfoPort.isWorldReduced`,
-    /// `:120-127`), sends `CliententityEvent` 22 (`REDUCED_DEBUG_INFO`) when
-    /// either bit is set and 23 (`FULL_DEBUG_INFO`) otherwise, exactly the
-    /// `ProtocolLibDebugInfoAdapter` packet (`:26-45`,
-    /// `force_reduced_debug` in `crates/server/src/plugins/api/spectator.rs`), and returns
+    /// owns, the `reduced_debug_info` game rule (`DebugInfoPort.isWorldReduced`),
+    /// sends `CliententityEvent` 22 (`REDUCED_DEBUG_INFO`) when
+    /// either bit is set and 23 (`FULL_DEBUG_INFO`) otherwise (`force_reduced_debug`
+    /// in `crates/beichen-plugin-bridge/src/api/spectator.rs`), and returns
     /// whether the player was online.
     ///
     /// The packet goes out at the call rather than one tick later: the host

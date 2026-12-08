@@ -2,7 +2,7 @@
 
 Independent Rust/WASM permissions resolver plugin for BeichenMC with LuckPerms-compatible SQL schema, context matching, and inheritance resolution.
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
 
 ## Build
 

@@ -39,7 +39,7 @@ interface scoreboard {
     /// when the player has no permission snapshot or no prefix.
     rank-prefix: func(player: player-id) -> option<string>;
 
-    /// R-NEW-WSG7 — LuckPerms suffix of a player (`getSuffix`), the companion
+    /// LuckPerms suffix of a player (`getSuffix`), the companion
     /// of `rank-prefix`: the compiled UHC `chat_name` wraps the identity in
     /// both (`ChatListener.formatGlobalChat`: prefix + identity + suffix).
     /// None when the player has no permission snapshot or no suffix.
@@ -70,7 +70,7 @@ interface scoreboard {
     clear: func(player: player-id, objective: string);
 
     /// One sidebar row with an optional right-aligned value column: the UHC
-    /// board's `SidebarRow` (`UhcBoard.Line`, `:556-569`). `text` is the row's
+    /// board's `SidebarRow` (`UhcBoard.Line`). `text` is the row's
     /// custom name (`Score.customName`); `value` is a text component sent as
     /// `NumberFormat.fixed`, which the client right-aligns (`none` keeps the
     /// objective's blank format).
@@ -83,7 +83,7 @@ interface scoreboard {
     /// `rows[i]`, top to bottom, scored `len - 1 - i` so the top row sorts
     /// first. A `none` slot is an ABSENT row: its entry is removed
     /// (`Score.resetScore`) rather than painted blank, so no other entry
-    /// changes score (`UhcBoard` `:262-268`, `:590-604`, 2.3.117-B).
+    /// changes score (`UhcBoard`, 2.3.117-B).
     record sidebar-value-spec {
         objective: string,
         title: text,
@@ -97,8 +97,8 @@ interface scoreboard {
     set-sidebar-values: func(spec: sidebar-value-spec);
 
     /// The same fixed-slot page as `set-sidebar-values`, shown on ONE player's
-    /// own board (`UhcBoard.personalBoards`, `UhcBoard.java:262-268`,
-    /// `:590-604`). The page is diffed against what that player's client
+    /// own board (`UhcBoard.personalBoards`,
+    /// ). The page is diffed against what that player's client
     /// shows: the shared page while the player has no personal one, else the
     /// personal page sent last. A later `set-sidebar-values` (the shared page)
     /// replaces every personal page with itself, as in the compiled UHC board.

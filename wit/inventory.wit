@@ -49,7 +49,7 @@ interface inventory {
 
     /// `ItemStack.addUnsafeEnchantment(enchant, level + 1)` on the stack in the
     /// flat wire `slot` (0..46, the `get-item` numbering), as
-    /// `ScenUpgradesScen.upgradeOneRandomEnchant` does (`ItemStack.java`). Returns
+    /// `ScenUpgradesScen.upgradeOneRandomEnchant` does. Returns
     /// the new level. Zero, with nothing written, when the slot is empty, out of
     /// range or the enchantment does not apply to the stack.
     add-enchant-level: func(player: player-id, slot: u32, enchant: string) -> s32;
@@ -100,9 +100,9 @@ interface inventory {
     set-item-edible: func(stack: item-stack, nutrition: s32, saturation: f32, eat-seconds: f32) -> item-stack;
 
     /// `Player.getInventory().getItemInMainHand()` (Paper) —
-    /// `LivingEntity.getMainHandItem` (`LivingEntity.java:2205-2207`) reading
+    /// `LivingEntity.getMainHandItem` reading
     /// the selected hotbar slot (`Inventory.getSelectedSlot`,
-    /// `Inventory.java:69`), the slot `set-held-item-slot` writes. None for an
+    /// ), the slot `set-held-item-slot` writes. None for an
     /// empty hand or an unknown player. Read-only.
     held-item: func(player: player-id) -> option<item-stack>;
 

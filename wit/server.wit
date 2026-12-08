@@ -49,7 +49,7 @@ interface server {
 
     /// `ServerLevel.sendParticles(ParticleOptions, x, y, z, count, dx, dy, dz,
     /// speed)` — one `ClientboundLevelParticlesPacket` per viewer in the
-    /// caller's level within 32 blocks (`:1376`) — the radius a `forced`
+    /// caller's level within 32 blocks — the radius a `forced`
     /// send raises to 512.
     ///
     /// `particle` is the registry key with its options in SNBT, exactly as
@@ -60,7 +60,7 @@ interface server {
         count: s32, offset: vec3, speed: f32, override-limiter: bool);
 
     /// `ParticleBuilder.receivers(player).spawn()` — the same burst as
-    /// `spawn-particle` for ONE player (`WalkTrailTask.java:49-53`): one
+    /// `spawn-particle` for ONE player: one
     /// `ClientboundLevelParticlesPacket` to that player's connection, with no
     /// 32-block radius since the receiver is named. Arguments mirror
     /// `spawn-particle` plus the receiving player; `override-limiter` is the

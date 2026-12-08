@@ -28,9 +28,9 @@ interface entity {
     /// Dismount `id` from its vehicle (no-op when not riding).
     dismount: func(id: entity-id);
 
-    /// Set the entity's `Pose` (`net/minecraft/world/entity/Pose.java`
-    /// names, e.g. "standing", "crouching", "sitting", "sleeping",
-    /// "swimming", "fall_flying"); unknown names are ignored.
+    /// Set the entity's `Pose` (vanilla pose names, e.g. "standing",
+    /// "crouching", "sitting", "sleeping", "swimming", "fall_flying");
+    /// unknown names are ignored.
     set-pose: func(id: entity-id, pose: string);
 
     /// Clear dropped item entities inside `region` (`finishRound` sweep);
@@ -109,7 +109,7 @@ interface entity {
         uuid: string,
         /// Dimension id of the entity's level (`minecraft:overworld`).
         %world: world-id,
-        /// The stored position (`UhcHost::entity_pos`). For an entity made by
+        /// The stored position of an entity. For an entity made by
         /// `summon` this is the physics centre: the `summon` position plus half
         /// the entity's height.
         pos: vec3,
@@ -124,17 +124,17 @@ interface entity {
     /// `entity-info` of `id`; none for an unknown id.
     get-entity-info: func(id: entity-id) -> option<entity-info>;
 
-    /// `Entity.setDeltaMovement(velocity)` (`Entity.java`); for a player also
+    /// `Entity.setDeltaMovement(velocity)`; for a player also
     /// the hurt flag that sends the motion (`Player.setVelocity`). False for an
     /// unknown id.
     set-entity-velocity: func(id: entity-id, velocity: vec3) -> bool;
 
     /// `Entity.setCustomName(name)` and `setCustomNameVisible(visible)`
-    /// (synched slots 2 and 3, `Entity.java`) on a non-player entity; `none`
+    /// (synched slots 2 and 3) on a non-player entity; `none`
     /// clears the name. False for an unknown id or a player.
     set-custom-name: func(id: entity-id, name: option<text>, visible: bool) -> bool;
 
-    /// `Mob.setTarget(target)` (`Mob.java`); `none` clears it. The target must
+    /// `Mob.setTarget(target)`; `none` clears it. The target must
     /// be a player: false when `mob` is not a mob, or `target` is unknown or
     /// not a player.
     set-mob-target: func(mob: entity-id, target: option<entity-id>) -> bool;
@@ -145,18 +145,18 @@ interface entity {
     tame: func(mob: entity-id, owner: player-id) -> bool;
 
     /// `LivingEntity.addEffect(new MobEffectInstance(...))` on a mob
-    /// (`LivingEntity.java`), with the effect-spec's flags. Returns whether the
+    /// with the effect-spec's flags. Returns whether the
     /// effect was applied: false for an unknown effect or mob, or an effect the
     /// mob's type is immune to.
     add-mob-effect: func(mob: entity-id, effect: effect-spec) -> bool;
 
-    /// `Entity.setInvulnerable(flag)` (`Entity.java`) on a non-player entity.
+    /// `Entity.setInvulnerable(flag)` on a non-player entity.
     /// False for an unknown id or a player.
     set-invulnerable: func(id: entity-id, invulnerable: bool) -> bool;
 
     // --- dropped items and region sweeps --------------------------------------
 
-    /// A dropped item entity (`ItemEntity`, `ItemEntity.java`).
+    /// A dropped item entity (`ItemEntity`).
     record item-entity-info {
         /// Network entity id.
         id: entity-id,
@@ -170,7 +170,7 @@ interface entity {
     /// bounds: the `finishRound` sweep's test). Empty for an unknown world.
     item-entities: func(%world: world-id, region: bounding-box) -> list<item-entity-info>;
 
-    /// `ItemEntity.setItem(stack)` (`ItemEntity.java`); the item slot (synched
+    /// `ItemEntity.setItem(stack)`; the item slot (synched
     /// index 8) is re-sent. A zero-length `stack` makes air. False for an
     /// unknown id or a non-item entity.
     set-item-entity-stack: func(id: entity-id, stack: item-stack) -> bool;
@@ -181,7 +181,7 @@ interface entity {
     /// an unknown world.
     remove-entities-of-kind: func(%world: world-id, kind: string, region: bounding-box) -> u32;
 
-    /// `Block.playerDestroy` without a player (`Block.java`, `dropResources`):
+    /// `Block.playerDestroy` without a player (`dropResources`):
     /// the item drops are rolled with `tool` (loot, enchantments, `match_tool`)
     /// and spawned at the block, the block is cleared, and no experience is
     /// dropped (the UHC natural break). False when the world is unknown, the
@@ -196,15 +196,15 @@ interface entity {
     set-sign-text: func(%world: world-id, pos: block-pos, lines: list<text>, front: bool) -> bool;
 
     /// `LivingEntity.swing(InteractionHand.MAIN_HAND)` on a player
-    /// (`LivingEntity.java`): the swing animation goes to the viewers. No-op for
+    /// : the swing animation goes to the viewers. No-op for
     /// an unknown player.
     swing-main-hand: func(player: player-id);
 
     // --- villager trades ------------------------------------------------------
 
-    /// One villager trade (`MerchantOffer`, `MerchantOffer.java:11-270`). Each
+    /// One villager trade (`MerchantOffer`). Each
     /// cost is an item stack: its item and count are the cost (`ItemCost.itemStack`,
-    /// `ItemCost.java:47-49`). The cost's component predicate travels in its
+    /// ). The cost's component predicate travels in its
     /// `*-predicate` field, encoded as `DataComponentExactPredicate`; the stack's
     /// component patch carries the same components for guests that read it. On
     /// a write a set predicate wins over the patch, and a patch without a
@@ -240,12 +240,12 @@ interface entity {
         cost-b-predicate: option<list<u8>>,
     }
 
-    /// `Villager.getRecipes()` (`VillagerNerf.java:148`): the offers of villager
+    /// `Villager.getRecipes()`: the offers of villager
     /// `id`. Empty for an unknown id or a non-villager.
     villager-offers: func(id: entity-id) -> list<merchant-offer>;
 
     /// `Villager.setRecipes(offers)` (`CraftMerchant.setRecipes` clears and
-    /// re-adds, `VillagerNerf.java:173`): replaces the whole list. False for an
+    /// re-adds): replaces the whole list. False for an
     /// unknown id or a non-villager.
     set-villager-offers: func(id: entity-id, offers: list<merchant-offer>) -> bool;
 
@@ -267,12 +267,12 @@ interface entity {
     }
 
     /// Roll the vanilla loot table `table` (`minecraft:entities/zombie`, …) with
-    /// `context` (`LootTable.getRandomItems`, `LootTable.java:126-127`), through
+    /// `context` (`LootTable.getRandomItems`), through
     /// the loot path mob death drops use. Empty for an unknown table.
     roll-loot-table: func(table: string, context: loot-context) -> list<item-stack>;
 
     /// One roll of `table` with the full killer context a QA roll builds
-    /// (`UhcCommand.runTestLoot`, `UhcCommand.java:1372-1381`): `origin` is
+    /// (`UhcCommand.runTestLoot`): `origin` is
     /// `ORIGIN`, luck is 0, and `subject` is `THIS_ENTITY`, `ATTACKING_ENTITY`
     /// and `LAST_DAMAGE_PLAYER` (Java's `.killer(target).lootedEntity(target)`),
     /// so a killer-gated predicate sees the same player a real kill would.
@@ -282,28 +282,28 @@ interface entity {
 
     // --- UHC scenario spawns and mob state (R58-R65) --------------------------
 
-    /// `World.getEntityCount()` (`MobHatManager.java:60`): the entities the
+    /// `World.getEntityCount()`: the entities the
     /// level `%world` holds. Zero for an unknown world.
     count-in-world: func(%world: world-id) -> u32;
 
-    /// `Villager.getProfession()` and `getVillagerLevel()` (`VillagerNerf.java:139-165`):
+    /// `Villager.getProfession()` and `getVillagerLevel()`:
     /// the profession's registry name (`minecraft:librarian`) and the level
     /// (1..=5). None for an unknown id and for anything that is not a
     /// `Villager`: a zombie villager and a wandering trader are not, as
     /// `getEntitiesByClass(Villager.class)` excludes them.
     villager-info: func(id: entity-id) -> option<tuple<string, s32>>;
 
-    /// `Entity.setCustomName(name)` alone (synched slot 2, `Entity.java`): `none`
+    /// `Entity.setCustomName(name)` alone (synched slot 2): `none`
     /// clears the name, and the visibility flag stays as it is. False for an
     /// unknown id or a player.
     set-custom-name-text: func(id: entity-id, name: option<text>) -> bool;
 
     /// `Entity.setCustomNameVisible(visible)` alone (synched slot 3,
-    /// `Entity.java`): the name text stays as it is. False for an unknown id or
+    /// ): the name text stays as it is. False for an unknown id or
     /// a player.
     set-custom-name-visible: func(id: entity-id, visible: bool) -> bool;
 
-    /// `Block.breakNaturally()` (`Block.java`): the block at `pos` is destroyed
+    /// `Block.breakNaturally()`: the block at `pos` is destroyed
     /// with no experience, and its item drops come back instead of spawning, so
     /// the caller can run its own drop event over them. `tool` rolls the loot
     /// (enchantments, `match_tool`). None for an unknown world, an air block or a
@@ -312,7 +312,7 @@ interface entity {
         tool: option<item-stack>) -> option<list<item-stack>>;
 
     /// A mob hat: `world.spawn(player.getLocation(), kind)` configured as
-    /// `MobHatManager.equip` does (`MobHatManager.java:76-108`): silent,
+    /// `MobHatManager.equip` does: silent,
     /// invulnerable, gravity-less, AI-less, never removed when far away,
     /// `SCALE = scale`, a baby when `ageable` and the type ages. It is then
     /// mounted on `player` (`player.addPassenger`). None when the spawn is
@@ -341,7 +341,7 @@ interface entity {
     /// A `LargeFireball` owned by `shooter` (a player or a tracked entity) and
     /// spawned in the shooter's level. It flies along the normalised `dir` at
     /// `speed * 0.1`, explodes with `yield-power` and carries the Biden blast
-    /// marker `(charged, speed)` (`BidenBlastScen`, `LargeFireball.java`). None
+    /// marker `(charged, speed)` (`BidenBlastScen`). None
     /// for an unknown shooter.
     spawn-fireball: func(shooter: entity-id, pos: vec3, dir: vec3, speed: f64,
         yield-power: f32, charged: bool) -> option<entity-id>;

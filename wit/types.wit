@@ -1,6 +1,6 @@
 package beichenmc:plugin@0.14.0;
 
-/// Shared vocabulary: identity types, the `GameHost`/`MeetupsHost` record
+/// Shared vocabulary: identity types, plugin host record
 /// shapes and the enums both sides speak. No WIT resources anywhere —
 /// everything is a plain id, record or enum so a guest call is a flat copy.
 interface types {
@@ -147,7 +147,7 @@ interface types {
         /// XP orb with an explicit value.
         xp-orb(tuple<vec3, s32>),
         /// Falling block that breaks when it lands: no placement and no item
-        /// (`FallingBlock.setCancelDrop`, `FallingBlockEntity.java:268-276`).
+        /// (`FallingBlock.setCancelDrop`).
         /// `falling-block` keeps placing its block.
         falling-block-no-drop(tuple<vec3, string>),
     }
@@ -248,12 +248,12 @@ interface types {
         /// integer (`NUMBERS`).
         numbers: bool,
         /// `NumberFormat.styled(Style.style(RED))` on the tab objective
-        /// (`UhcGame.PLAYER_LIST_HEALTH_FORMAT`, `UhcGame.java:214-215`).
+        /// (`UhcGame.PLAYER_LIST_HEALTH_FORMAT`).
         red-tab-number: bool,
     }
 
     /// A GUI grid item: a slot and the stack to show in it (the
-    /// `MeetupsHost::open_gui` `(slot, ItemStack)` pair).
+    /// GUI slot `(slot, ItemStack)` pair.
     record gui-item {
         /// 0-based slot in the GUI's own grid (`rows * 9`); player-inventory
         /// rows below the grid are not addressable.
@@ -401,7 +401,7 @@ interface types {
         item(item-stack),
     }
 
-    /// `SoundSource` (`net/minecraft/sounds/SoundSource.java`): the mixer
+    /// `SoundSource`: the mixer
     /// category a sound plays in. Declared in vanilla order; the ordinal is
     /// the wire `source` VarInt of `ClientboundSoundPacket`.
     enum sound-source {
@@ -439,7 +439,7 @@ interface types {
     }
 
     /// The options the client declared in its `ClientInformation` packet
-    /// (`net/minecraft/server/network/ClientInformation`, the fields Paper's
+    /// (the fields Paper's
     /// `Player#getClientOption` exposes). `view-distance` is the raw value
     /// the client declared; the effective view distance the server uses is
     /// clamped to the server's.

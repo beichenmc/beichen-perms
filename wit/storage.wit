@@ -59,7 +59,7 @@ interface storage {
 
     /// The child keys one level under the dotted `prefix`, with the prefix
     /// removed, sorted (`HostConfigStore.file_names` and the directory probes
-    /// of `plugins/lib/uhc/src/host_config.rs`, `HostConfigService.java:24-100` —
+    /// of `plugins/lib/uhc/src/host_config.rs`, —
     /// `/guardarconfig` and `/cargarconfig` list and test
     /// `host-configs/<name>.yml`). The store is a YAML mapping, not the file
     /// system, so the answer is that mapping's children: `keys("uhc.host-configs")`

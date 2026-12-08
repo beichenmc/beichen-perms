@@ -8,13 +8,13 @@ interface %world {
     use types.{block-pos, block-state, border-spec, difficulty, fill-op, item-stack, player-id, text, vec3, weather-state, world-id, world-info};
 
     /// One saved level folder snapshot (`LobbyWorldService.listSnapshots`'s
-    /// `Path` plus its directory mtime, `:743-767`).
+    /// `Path` plus its directory mtime).
     record level-snapshot {
         /// The snapshot's name, the folder under
         /// `<plugin data dir>/level-snapshots/`.
         name: string,
         /// Directory mtime in epoch milliseconds — the sort key of
-        /// `list-level-snapshots` (`SNAPSHOT_AGE`, `LobbyWorldService.java:759-767`).
+        /// `list-level-snapshots` (`SNAPSHOT_AGE`).
         modified-ms: s64,
     }
 
@@ -40,7 +40,7 @@ interface %world {
     /// 4096-changes-per-tick-per-plugin budget as `set-block`.
     set-blocks: func(%world: world-id, changes: list<tuple<block-pos, block-state>>) -> u32;
 
-    /// R-NEW-WSG1c — replace every block in the inclusive box `min..=max`
+    /// Replace every block in the inclusive box `min..=max`
     /// whose state string (the `get-block` form) is one of `from` with `to`,
     /// in one native pass (`MeetupFillService.replaceInChunk`'s sweep). Returns
     /// the number of blocks replaced. A single host call, so the sweep is not
@@ -194,13 +194,13 @@ interface %world {
     /// buffer: the size interpolates from its current value to `target-size`
     /// over `seconds` (`ClientboundSetBorderLerpSize`, `lerp_time` in
     /// milliseconds) and `damage-buffer` becomes the safe zone. Vanilla
-    /// `WorldBorder.java` `setSize`. An unknown world is a no-op.
+    /// `setSize`. An unknown world is a no-op.
     move-world-border: func(%world: world-id, target-size: f64, seconds: s64,
         damage-buffer: f64);
 
     /// `World.getGameRuleValue(name)` as its string form (`"true"`/`"false"`
     /// for a boolean rule, the decimal value for an integer rule). None for an
-    /// unknown rule or an unknown world. Vanilla `GameRules.java`.
+    /// unknown rule or an unknown world. Vanilla.
     get-game-rule: func(%world: world-id, name: string) -> option<string>;
 
     /// `ServerLevel.levelEvent(event, pos, data)` (`World.playEffect`): the
@@ -210,7 +210,7 @@ interface %world {
     level-event: func(%world: world-id, event: s32, pos: block-pos, data: s32);
 
     /// `create-level-typed` from a bundled level, the guest-side half of Java's
-    /// `LobbyWorldService.installBundledWorld` (`LobbyWorldService.java:586-640`):
+    /// `LobbyWorldService.installBundledWorld`:
     /// the ZIP archive `bundle` — a path inside this plugin's data directory
     /// (`<plugins_dir>/<plugin>/lobby/uhcmundo_lobby.zip`), confined like
     /// `storage.read-config` — is unpacked into
@@ -221,7 +221,7 @@ interface %world {
     /// `create-level-typed` creates it. Region files already present there are
     /// loaded and the unpack is skipped, so a second call after a restart costs
     /// nothing. Vanilla's ender-dragon init is suppressed when the created
-    /// level is the End type (`ServerLevel.java:297-300` gates it on
+    /// level is the End type (gates it on
     /// `DimensionType.hasEnderDragonFight`; a bundled lobby is a waiting room,
     /// as the compiled adapter's `ensure_lobby_level` treats it). None when the
     /// bundle is absent, unreadable, holds no region data, the dimension type
@@ -231,8 +231,8 @@ interface %world {
     /// Create level `key` as the named vanilla dimension type with the
     /// ender-dragon fight a dragon-fight type would start suppressed, and no
     /// generator data of its own (`DimensionType.hasEnderDragonFight`,
-    /// `ServerLevel.java:297-300`; `LobbyWorldService.createLobbyWorld` over a
-    /// folder that holds no region data). R-NEW-wsg4 — the guest's half of
+    /// `LobbyWorldService.createLobbyWorld` over a
+    /// folder that holds no region data). The guest's half of
     /// `ensure_lobby_level`: a lobby with no bundled stadium is still a level
     /// (the compiled adapter always creates it, and the deck is built into it).
     /// None for an unknown type or a key in use / invalid.
@@ -240,13 +240,13 @@ interface %world {
 
     /// Copy the level's dimension folder into the plugin's data directory as
     /// `level-snapshots/<name>/` (`LobbyWorldService.snapshotLobby`,
-    /// `:646-741`): the tree is copied file by file, `session.lock` skipped
+    /// ): the tree is copied file by file, `session.lock` skipped
     /// and the plugin's data subtree skipped (this port keeps the data folder
     /// inside the world container, Java's is outside it). A loaded level has
     /// its pending chunk, entity and POI writes flushed first
-    /// (`ServerLevel.save`, `ServerLevel.java:879-899`). `name` must be one
+    /// (`ServerLevel.save`). `name` must be one
     /// path component (no `/`, no `\`, no `..`, not empty); a name that
-    /// already exists is an error (`Files.exists` in the loop at `:669-677`
+    /// already exists is an error (`Files.exists` in the loop
     /// picks a suffix, a plugin supplies its own names, so a collision is
     /// reported instead). `key` is a level key this server accepts for
     /// `create-level-typed`; `minecraft:overworld`, `minecraft:the_nether` and
@@ -257,17 +257,17 @@ interface %world {
     snapshot-level-files: func(key: string, name: string) -> result<_, string>;
 
     /// The plugin's snapshots, newest first (`LobbyWorldService.listSnapshots`,
-    /// `:743-756`: directory mtime, then the name, reversed). Empty when no
+    /// : directory mtime, then the name, reversed). Empty when no
     /// snapshot was taken.
     list-level-snapshots: func() -> list<level-snapshot>;
 
     /// Delete the snapshot `name` (`LobbyWorldService`'s `deleteTree`,
-    /// `:626-638`). `Err` for a name that is not one path component or names
+    /// ). `Err` for a name that is not one path component or names
     /// no snapshot.
     remove-level-snapshot: func(name: string) -> result<_, string>;
 
     /// Replace the dimension folder's contents with the snapshot's
-    /// (`LobbyWorldService.restoreLobby`'s copy, `:844-897`): the snapshot is
+    /// (`LobbyWorldService.restoreLobby`'s copy): the snapshot is
     /// copied over the folder file by file, so a file the snapshot does not
     /// hold stays where it is — the copy never deletes first, exactly as the
     /// pre-cutover UHC `restore_lobby` (removed with the compiled UHC, 2026-11-12)
@@ -289,8 +289,8 @@ interface %world {
     reset-level-files-from-bundle: func(key: string, bundle: string) -> result<_, string>;
 
     /// The chiseled bookshelves in the box `min..=max`
-    /// (`LobbyLibraryService.librarySlots`' shelf scan, `:260-273`).
-    /// R-NEW-wsg4 — the lobby library's `library_shelves_in`. `Err("not-resident")`
+    /// (`LobbyLibraryService.librarySlots`' shelf scan).
+    /// List chiseled bookshelves in a loaded region. `Err("not-resident")`
     /// when a chunk of the box is not loaded yet (the caller pins it and
     /// retries); `Err` otherwise for an unknown world.
     chiseled-shelves: func(%world: world-id, min: block-pos, max: block-pos) -> result<list<block-pos>, string>;
@@ -298,12 +298,12 @@ interface %world {
     /// The six slots of the chiseled bookshelf at `pos`
     /// (`ChiseledBookShelfBlockEntity`'s container). `None` for a position
     /// that is not a shelf or a non-resident chunk.
-    /// R-NEW-wsg4 — the lobby library's `library_shelf_slots`.
+    /// Read the six slots of the chiseled bookshelf at `pos`.
     chiseled-shelf-slots: func(%world: world-id, pos: block-pos) -> option<list<item-stack>>;
 
-    /// `ChiseledBookShelfBlockEntity.setItem` / `removeItem` (`:90-98`, `:79-88`)
+    /// `ChiseledBookShelfBlockEntity.setItem` / `removeItem`
     /// plus the `updateState` block flags: an empty `stack` clears the slot.
     /// `false` for `slot >= 6`, a position that is not a shelf, or an unknown
-    /// world. R-NEW-wsg4 — the lobby library's `library_shelf_set`.
+    /// world. Update one slot of a chiseled bookshelf.
     chiseled-shelf-set: func(%world: world-id, pos: block-pos, slot: u32, stack: item-stack) -> bool;
 }
