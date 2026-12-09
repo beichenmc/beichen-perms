@@ -14,15 +14,17 @@ use crate::bindings::beichenmc::plugin::commands::CommandSender;
 use crate::bindings::beichenmc::plugin::events::{self, Event, EventKind};
 use crate::bindings::beichenmc::plugin::types::Priority;
 use crate::bindings::beichenmc::plugin::{clock, db, log, perms, player, scheduler, server, storage, world};
-use crate::load::{Cell, Loader, Publish, Work, parse_group_names, parse_groups, parse_player, parse_user, undashed, uuid_forms};
-use crate::resolve::{PrimaryCalc, Resolved, dimension_kind};
+use crate::load::{
+    Cell, Config, Loader, Publish, Work, parse_group_names, parse_groups, parse_player, parse_user, undashed,
+    uuid_forms,
+};
+use crate::resolve::{Resolved, dimension_kind};
 
 /// The config file in the plugin's data directory (`plugins/perms/`).
 const CONFIG_FILE: &str = "config.yml";
 const TICKS_PER_SECOND: u32 = 20;
-/// How often a player's world and game mode are compared with the ones their nodes were resolved in.
+/// How often a player's world, game mode, and temporary node expiries are checked against cached rows.
 const CONTEXT_POLL_TICKS: u32 = TICKS_PER_SECOND;
-const DEFAULT_REFRESH_SECS: u32 = 30;
 /// Group table (`luckperms_groups`); `default` always counts.
 const GROUP_NAMES_SQL: &str = "SELECT name FROM luckperms_groups";
 /// `ORDER BY id`: rows arrive in insertion order, so of two rows with identical key/contexts/expiry-flag
@@ -32,13 +34,6 @@ const GROUPS_SQL: &str =
 const PLAYER_SQL: &str = "SELECT username, primary_group FROM luckperms_players WHERE uuid = ? OR uuid = ?";
 const USER_SQL: &str =
     "SELECT permission, value, server, world, expiry, contexts FROM luckperms_user_permissions WHERE uuid = ? OR uuid = ? ORDER BY id";
-
-struct Config {
-    server_context: String,
-    refresh_secs: u32,
-    /// `primary-group-calculation`: `parents-by-weight` by default unless configured otherwise.
-    primary_calc: PrimaryCalc,
-}
 
 struct State {
     loader: Loader,
@@ -76,38 +71,26 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 fn read_config() -> Config {
-    let mut config = Config {
-        server_context: "global".to_string(),
-        refresh_secs: DEFAULT_REFRESH_SECS,
-        primary_calc: PrimaryCalc::default(),
-    };
     let Some(text) = storage::read_config(CONFIG_FILE) else {
-        return config;
+        return Config::default();
     };
-    match serde_yaml::from_str::<serde_yaml::Value>(&text) {
-        Ok(value) => {
-            if let Some(context) = value.get("server-context").and_then(|v| v.as_str()) {
-                config.server_context = context.to_string();
-            }
-            if let Some(secs) = value.get("refresh-secs").and_then(|v| v.as_u64()) {
-                config.refresh_secs = secs.clamp(1, 3600) as u32;
-            }
-            // Standard key name; `primary_group_calculation` is accepted too.
-            let calc = value.get("primary-group-calculation").or_else(|| value.get("primary_group_calculation"));
-            if let Some(calc) = calc.and_then(|v| v.as_str()) {
-                config.primary_calc = PrimaryCalc::parse(calc);
-            }
+    match Config::parse(&text) {
+        Ok(config) => config,
+        Err(e) => {
+            log::log(
+                log::Level::Warn,
+                &format!("perms: {CONFIG_FILE} unreadable ({e}), using the defaults"),
+            );
+            Config::default()
         }
-        Err(e) => log::log(
-            log::Level::Warn,
-            &format!("perms: {CONFIG_FILE} unreadable ({e}), using the defaults"),
-        ),
     }
-    config
 }
 
 /// `PlayerJoin`: start resolving the player (a non-UUID id cannot be a SQL user key).
 fn on_join(player_id: &str) {
+    if with_state(|s| s.db_unconfigured) {
+        return;
+    }
     let Some(uuid) = uuid_forms(player_id) else {
         log::log(
             log::Level::Warn,
@@ -128,6 +111,9 @@ fn on_quit(player_id: &str) {
 
 /// The refresh cycle: reload the group table and re-resolve every online player.
 fn refresh() {
+    if with_state(|s| s.db_unconfigured) {
+        return;
+    }
     let online: Vec<String> = player::online_players()
         .iter()
         .filter_map(|p| uuid_forms(&p.player))
@@ -240,8 +226,12 @@ fn sync_contexts() {
     with_state(|s| s.loader.set_contexts(players));
 }
 
-/// The once-a-second check: a player that changed world or game mode is re-resolved from the loaded rows.
+/// The once-a-second check: a player that changed world/game mode or had a temporary node expire
+/// is re-resolved from the loaded rows.
 fn recheck_contexts() {
+    if with_state(|s| s.db_unconfigured) {
+        return;
+    }
     sync_contexts();
     let now = clock::now_millis() / 1000;
     for publish in with_state(|s| s.loader.rewarm(now)) {
@@ -368,7 +358,18 @@ impl Guest for Component {
     }
 
     fn on_disable() {
-        *STATE.lock() = None;
+        let tasks = STATE.lock().take().map(|s| (s.refresh_task, s.context_task, s.poll_task));
+        if let Some((refresh_id, context_id, poll_id)) = tasks {
+            if refresh_id != 0 {
+                scheduler::cancel_task(refresh_id);
+            }
+            if context_id != 0 {
+                scheduler::cancel_task(context_id);
+            }
+            if let Some(poll_id) = poll_id {
+                scheduler::cancel_task(poll_id);
+            }
+        }
     }
 
     fn on_event(_handler: u32, event: Event) -> Event {

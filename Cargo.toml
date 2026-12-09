@@ -3,7 +3,7 @@
 [package]
 name = "perms"
 description = "Independent Rust/WASM permissions resolver plugin for BeichenMC. Reads luckperms_* SQL tables through the db interface and publishes per-player snapshots."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 publish = false

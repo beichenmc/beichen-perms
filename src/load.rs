@@ -57,17 +57,70 @@ struct Job {
     user: Part<Vec<PermNode>>,
 }
 
-/// The rows one player resolved from last, and the context they were resolved in.
+/// Default periodic refresh interval (`refresh-secs`).
+pub const DEFAULT_REFRESH_SECS: u32 = 30;
+
+/// Plugin configuration (`plugins/perms/config.yml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub server_context: String,
+    pub refresh_secs: u32,
+    /// `primary-group-calculation`: `parents-by-weight` by default unless configured otherwise.
+    pub primary_calc: PrimaryCalc,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server_context: "global".to_string(),
+            refresh_secs: DEFAULT_REFRESH_SECS,
+            primary_calc: PrimaryCalc::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Parse `config.yml`, accepting hyphenated and underscored keys (plus LuckPerms's `server` key).
+    pub fn parse(text: &str) -> Result<Self, serde_yaml::Error> {
+        let mut config = Self::default();
+        let value = serde_yaml::from_str::<serde_yaml::Value>(text)?;
+        let context = value
+            .get("server-context")
+            .or_else(|| value.get("server_context"))
+            .or_else(|| value.get("server"));
+        if let Some(context) = context.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            config.server_context = context.to_string();
+        }
+        let secs = value.get("refresh-secs").or_else(|| value.get("refresh_secs"));
+        if let Some(secs) = secs.and_then(|v| v.as_u64()) {
+            config.refresh_secs = secs.clamp(1, 3600) as u32;
+        }
+        let calc = value
+            .get("primary-group-calculation")
+            .or_else(|| value.get("primary_group_calculation"));
+        if let Some(calc) = calc.and_then(|v| v.as_str()) {
+            config.primary_calc = PrimaryCalc::parse(calc);
+        }
+        Ok(config)
+    }
+}
+
+/// The rows one player resolved from last, the context they were resolved in, and the earliest
+/// future expiry timestamp (`expiry > now`) that can change their resolution.
 struct Cached {
     /// The stored primary group, `None` when the player has no `luckperms_players` row.
     primary: Option<String>,
     user: Vec<PermNode>,
     ctx: Context,
+    /// Earliest future expiry timestamp (unix seconds) across `user` and `groups` as of the last resolve.
+    next_expiry: Option<i64>,
 }
 
 pub struct Loader {
     server_context: String,
     groups: Option<GroupTable>,
+    /// Whether any row in `groups` carries a non-zero expiry timestamp.
+    has_temp_group_nodes: bool,
     groups_owed: bool,
     groups_sent: bool,
     names_owed: bool,
@@ -95,6 +148,7 @@ impl Loader {
         Self {
             server_context: server_context.to_string(),
             groups: None,
+            has_temp_group_nodes: false,
             groups_owed: false,
             groups_sent: false,
             names_owed: false,
@@ -236,6 +290,7 @@ impl Loader {
             for name in names.iter().map(|n| normalize_group(n)).chain(std::iter::once(normalize_group("default"))) {
                 table.insert(name.clone(), rows.get(&name).cloned().unwrap_or_default());
             }
+            self.has_temp_group_nodes = table.values().flatten().any(|n| n.expiry != 0);
             self.groups = Some(table);
             self.fallback = false;
         } else if self.names_failed {
@@ -244,6 +299,7 @@ impl Loader {
             if self.groups.is_none() || self.fallback {
                 let mut table = rows.clone();
                 table.entry(normalize_group("default")).or_default();
+                self.has_temp_group_nodes = table.values().flatten().any(|n| n.expiry != 0);
                 self.groups = Some(table);
                 if !self.fallback {
                     self.notes.push(
@@ -316,27 +372,31 @@ impl Loader {
             let Some(job) = self.jobs.remove(&uuid) else { continue };
             let (Part::Done(primary), Part::Done(user)) = (job.player, job.user) else { continue };
             let ctx = self.context_of(&uuid);
-            self.cache.insert(uuid.clone(), Cached { primary, user, ctx });
+            self.cache.insert(uuid.clone(), Cached { primary, user, ctx, next_expiry: None });
             out.extend(self.resolve_cached(&uuid, now));
         }
         out
     }
 
-    /// Re-resolve, from the rows already loaded (no query), every player whose context moved since
-    /// their rows were last resolved: a world change or a game-mode change flips which scoped nodes
-    /// apply. Returns the resolutions that changed.
+    /// Re-resolve, from the rows already loaded (no query), every player whose context moved or
+    /// whose earliest temporary node expired since their rows were last resolved. Returns the
+    /// resolutions that changed.
     pub fn rewarm(&mut self, now: i64) -> Vec<Publish> {
-        let moved: Vec<String> = self
+        let due: Vec<String> = self
             .cache
             .iter()
-            .filter(|(uuid, cached)| self.contexts.get(*uuid).is_some_and(|ctx| *ctx != cached.ctx))
+            .filter(|(uuid, cached)| {
+                self.contexts.get(*uuid).is_some_and(|ctx| *ctx != cached.ctx)
+                    || cached.next_expiry.is_some_and(|exp| now >= exp)
+            })
             .map(|(uuid, _)| uuid.clone())
             .collect();
         let mut out = Vec::new();
-        for uuid in moved {
-            let ctx = self.context_of(&uuid);
-            if let Some(cached) = self.cache.get_mut(&uuid) {
-                cached.ctx = ctx;
+        for uuid in due {
+            if let Some(ctx) = self.contexts.get(&uuid).cloned() {
+                if let Some(cached) = self.cache.get_mut(&uuid) {
+                    cached.ctx = ctx;
+                }
             }
             out.extend(self.resolve_cached(&uuid, now));
         }
@@ -346,7 +406,17 @@ impl Loader {
     /// Resolve `uuid` from its cached rows in its cached context; `Some` when it differs from the last publish.
     fn resolve_cached(&mut self, uuid: &str, now: i64) -> Option<Publish> {
         let groups = self.groups.as_ref()?;
-        let cached = self.cache.get(uuid)?;
+        let cached = self.cache.get_mut(uuid)?;
+        let user_exp = earliest_expiry(cached.user.iter(), now);
+        let group_exp = if self.has_temp_group_nodes {
+            earliest_expiry(groups.values().flatten(), now)
+        } else {
+            None
+        };
+        cached.next_expiry = match (user_exp, group_exp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let resolved = resolve_with(&cached.user, groups, cached.primary.as_deref(), self.calc, &cached.ctx, now);
         if self.published.get(uuid) == Some(&resolved) {
             return None;
@@ -399,6 +469,10 @@ fn text(c: &Cell) -> String {
     }
 }
 
+fn earliest_expiry<'a>(rows: impl Iterator<Item = &'a PermNode>, now: i64) -> Option<i64> {
+    rows.filter_map(|n| (n.expiry > now).then_some(n.expiry)).min()
+}
+
 fn int(c: &Cell) -> i64 {
     match c {
         Cell::Int(i) => *i,
@@ -408,11 +482,30 @@ fn int(c: &Cell) -> i64 {
     }
 }
 
+fn bool_cell(c: &Cell) -> bool {
+    match c {
+        Cell::Int(i) => *i != 0,
+        Cell::Real(f) => *f != 0.0,
+        Cell::Text(s) => {
+            let t = s.trim();
+            if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("t") {
+                true
+            } else if t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("f") || t.is_empty() {
+                false
+            } else {
+                t.parse::<i64>().is_ok_and(|i| i != 0)
+            }
+        }
+        Cell::Bytes(b) => b.iter().any(|&x| x != 0),
+        Cell::Null => false,
+    }
+}
+
 /// One permission row from columns `at..at + 6`: permission, value, server, world, expiry, contexts.
 fn node(row: &[Cell], at: usize) -> PermNode {
     PermNode::new(
         text(cell(row, at)),
-        int(cell(row, at + 1)) != 0,
+        bool_cell(cell(row, at + 1)),
         &text(cell(row, at + 2)),
         &text(cell(row, at + 3)),
         int(cell(row, at + 4)),
@@ -825,5 +918,128 @@ mod tests {
         loader.got_player(ALICE, None);
         loader.got_user(ALICE, Vec::new());
         assert_eq!(loader.finish(0).len(), 1, "a rejoin publishes again");
+    }
+
+    fn temp_user(permission: &str, value: i64, expiry: i64) -> Vec<Cell> {
+        let mut row = user(permission, value);
+        row[4] = Cell::Int(expiry);
+        row
+    }
+
+    fn temp_group(name: &str, permission: &str, value: i64, expiry: i64) -> Vec<Cell> {
+        let mut row = vec![Cell::Text(name.into())];
+        row.extend(temp_user(permission, value, expiry));
+        row
+    }
+
+    #[test]
+    fn temporary_user_nodes_expire_promptly_on_rewarm_without_queries() {
+        let mut loader = Loader::new("meetups");
+        let mut nether_temp = temp_user("nether.perk", 1, 150);
+        nether_temp[3] = Cell::Text("world_nether".into());
+        loader.set_contexts(vec![(ALICE.into(), "world".into(), "normal".into(), "survival".into())]);
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_player(ALICE, None);
+        loader.got_user(
+            ALICE,
+            parse_user(&[user("perm.stay", 1), temp_user("temp.first", 1, 100), nether_temp, temp_user("temp.second", 1, 200)]),
+        );
+        let initial = loader.finish(50);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].resolved.get("temp.first"), Some(true));
+        assert_eq!(initial[0].resolved.get("temp.second"), Some(true));
+
+        assert!(loader.rewarm(99).is_empty(), "not expired yet");
+        let at_100 = loader.rewarm(100);
+        assert_eq!(at_100.len(), 1, "first temporary node expired");
+        assert_eq!(at_100[0].resolved.get("temp.first"), None);
+        assert_eq!(at_100[0].resolved.get("temp.second"), Some(true));
+        assert_eq!(at_100[0].resolved.get("perm.stay"), Some(true));
+        assert!(loader.owed().is_empty(), "no query needed for expiry");
+
+        // Non-matching context expiry at 150 advances next_expiry without re-publishing.
+        assert!(loader.rewarm(150).is_empty());
+        assert!(loader.rewarm(199).is_empty());
+
+        let at_200 = loader.rewarm(200);
+        assert_eq!(at_200.len(), 1, "second temporary node expired");
+        assert_eq!(at_200[0].resolved.get("temp.second"), None);
+        assert!(loader.rewarm(250).is_empty(), "no further expiries");
+    }
+
+    #[test]
+    fn temporary_group_nodes_expire_promptly_on_rewarm() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(parse_groups(&[
+            temp_group("vip", "event.perk", 1, 300),
+            temp_group("vip", "weight.50", 1, 300),
+            group("vip", "vip.stay", 1),
+        ]));
+        loader.got_group_names(vec!["vip".into()]);
+        loader.got_player(ALICE, Some("vip".into()));
+        loader.got_user(ALICE, parse_user(&[user("group.vip", 1)]));
+
+        let initial = loader.finish(100);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].resolved.get("event.perk"), Some(true));
+        assert_eq!(initial[0].resolved.weight, 50);
+
+        assert!(loader.rewarm(299).is_empty());
+        let at_300 = loader.rewarm(300);
+        assert_eq!(at_300.len(), 1);
+        assert_eq!(at_300[0].resolved.get("event.perk"), None);
+        assert_eq!(at_300[0].resolved.get("vip.stay"), Some(true));
+        assert_eq!(at_300[0].resolved.weight, 0);
+    }
+
+    #[test]
+    fn parse_user_handles_text_and_bit_boolean_cells() {
+        let row = |perm: &str, val: Cell| {
+            vec![
+                Cell::Text(perm.into()),
+                val,
+                Cell::Text("global".into()),
+                Cell::Text("global".into()),
+                Cell::Int(0),
+                Cell::Text("{}".into()),
+            ]
+        };
+        let nodes = parse_user(&[
+            row("a", Cell::Text("true".into())),
+            row("b", Cell::Text("false".into())),
+            row("c", Cell::Text("1".into())),
+            row("d", Cell::Bytes(vec![1])),
+            row("e", Cell::Bytes(vec![0])),
+            row("f", Cell::Null),
+        ]);
+        let vals: Vec<bool> = nodes.iter().map(|n| n.value).collect();
+        assert_eq!(vals, vec![true, false, true, true, false, false]);
+    }
+
+    #[test]
+    fn config_parse_supports_defaults_aliases_and_clamping() {
+        assert_eq!(Config::parse("{}").unwrap(), Config::default());
+        let cfg = Config::parse(
+            "server-context: ' meetups '\nrefresh-secs: 0\nprimary-group-calculation: all-parents-by-weight\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.server_context, "meetups");
+        assert_eq!(cfg.refresh_secs, 1);
+        assert_eq!(cfg.primary_calc, PrimaryCalc::AllParentsByWeight);
+
+        let alias = Config::parse(
+            "server: uhc\nrefresh_secs: 99999\nprimary_group_calculation: stored\n",
+        )
+        .unwrap();
+        assert_eq!(alias.server_context, "uhc");
+        assert_eq!(alias.refresh_secs, 3600);
+        assert_eq!(alias.primary_calc, PrimaryCalc::Stored);
+
+        assert!(Config::parse("server: [unclosed").is_err());
     }
 }

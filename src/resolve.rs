@@ -159,12 +159,13 @@ impl PermNode {
         } else {
             NodeKind::Permission
         };
-        // Build canonical keys from parsed fields so `group.VIP`/`group.vip` and `weight.05`/`weight.5` deduplicate.
+        // Build canonical keys from parsed fields so `group.VIP`/`group.vip`, `weight.05`/`weight.5`,
+        // and escaped/unescaped prefix/suffix forms deduplicate.
         let key = match &kind {
-            NodeKind::Group(_) => lower.clone(),
+            NodeKind::Group(name) => format!("group.{name}"),
             NodeKind::Weight(weight) => format!("weight.{weight}"),
-            NodeKind::Prefix(priority, text) => format!("prefix.{priority}.{text}"),
-            NodeKind::Suffix(priority, text) => format!("suffix.{priority}.{text}"),
+            NodeKind::Prefix(priority, text) => format!("prefix.{priority}.{}", escape_meta(text)),
+            NodeKind::Suffix(priority, text) => format!("suffix.{priority}.{}", escape_meta(text)),
             NodeKind::Permission => permission.clone(),
         };
         let lkey = key.to_ascii_lowercase();
@@ -341,6 +342,7 @@ fn settle_primary(user_rows: &[PermNode], stored: Option<&str>, calc: PrimaryCal
 }
 
 /// Resolve one player's nodes with a stored primary group and the `stored` calculation. See [`resolve_with`].
+#[cfg(test)]
 pub fn resolve(
     user_rows: &[PermNode],
     groups: &GroupTable,
@@ -374,14 +376,14 @@ pub fn resolve_with(
     let (primary_group, give_default) = settle_primary(user_rows, stored_primary, calc);
     let given = give_default.then(|| PermNode::new("group.default".into(), true, "global", "global", 0, "{}"));
     let user_nodes = holder_nodes(user_rows.iter().chain(given.iter()), ctx, now);
-    let walk = inherit_groups(&user_nodes, groups, &primary_group, ctx, now);
-    let weight_of = |name: &str| group_weight(groups.get(name).map(Vec::as_slice).unwrap_or(&[]), now);
+    let mut weight_cache: HashMap<String, i32> = HashMap::new();
+    let walk = inherit_groups(&user_nodes, groups, &primary_group, ctx, now, &mut weight_cache);
     let published = match calc {
         PrimaryCalc::Stored => primary_group.clone(),
         PrimaryCalc::ParentsByWeight => {
             let mut best: Option<(String, i32)> = None;
             for name in own_groups(&user_nodes, groups) {
-                let weight = weight_of(&name);
+                let weight = cached_group_weight(&mut weight_cache, groups, &name, now);
                 if best.as_ref().is_none_or(|(_, w)| weight > *w) {
                     best = Some((name, weight));
                 }
@@ -390,14 +392,16 @@ pub fn resolve_with(
         }
         PrimaryCalc::AllParentsByWeight => {
             let mut order: Vec<&str> = walk.iter().map(|(name, _)| name.as_str()).collect();
-            order.sort_by_cached_key(|name| (Reverse(weight_of(name)), *name != primary_group));
+            order.sort_by_cached_key(|name| {
+                (Reverse(cached_group_weight(&mut weight_cache, groups, name, now)), *name != primary_group)
+            });
             order.first().map_or_else(|| primary_group.clone(), |name| name.to_string())
         }
     };
 
     let weight = walk
         .iter()
-        .map(|(name, _)| group_weight(groups.get(name).map(Vec::as_slice).unwrap_or(&[]), now))
+        .map(|(name, _)| cached_group_weight(&mut weight_cache, groups, name, now))
         .max()
         .unwrap_or(0);
 
@@ -475,10 +479,16 @@ fn own_groups(nodes: &[&PermNode], groups: &GroupTable) -> Vec<String> {
 /// (missing weight = 0) and, for a user, primary group first.
 ///
 /// [`distinct`] has already resolved duplicate rows so a newer `false` node cancels an older `true` one.
-fn parents(nodes: &[&PermNode], primary: Option<&str>, groups: &GroupTable, now: i64) -> Vec<String> {
+fn parents(
+    nodes: &[&PermNode],
+    primary: Option<&str>,
+    groups: &GroupTable,
+    now: i64,
+    weight_cache: &mut HashMap<String, i32>,
+) -> Vec<String> {
     let mut names = own_groups(nodes, groups);
     names.sort_by_cached_key(|n| {
-        let weight = group_weight(groups.get(n).map(Vec::as_slice).unwrap_or(&[]), now);
+        let weight = cached_group_weight(weight_cache, groups, n, now);
         (Reverse(weight), primary != Some(n.as_str()))
     });
     names
@@ -493,12 +503,14 @@ fn inherit_groups<'a>(
     primary_group: &str,
     ctx: &Context,
     now: i64,
+    weight_cache: &mut HashMap<String, i32>,
 ) -> Vec<(String, Vec<&'a PermNode>)> {
     fn visit<'a>(
         name: String,
         groups: &'a GroupTable,
         ctx: &Context,
         now: i64,
+        weight_cache: &mut HashMap<String, i32>,
         seen: &mut HashSet<String>,
         walk: &mut Vec<(String, Vec<&'a PermNode>)>,
     ) {
@@ -507,23 +519,35 @@ fn inherit_groups<'a>(
         }
         let rows = groups.get(&name).map(Vec::as_slice).unwrap_or(&[]);
         let nodes = holder_nodes(rows.iter(), ctx, now);
-        let next = parents(&nodes, None, groups, now);
+        let next = parents(&nodes, None, groups, now, weight_cache);
         walk.push((name, nodes));
         for parent in next {
-            visit(parent, groups, ctx, now, seen, walk);
+            visit(parent, groups, ctx, now, weight_cache, seen, walk);
         }
     }
     let mut seen = HashSet::new();
     let mut walk = Vec::new();
-    for parent in parents(user_nodes, Some(primary_group), groups, now) {
-        visit(parent, groups, ctx, now, &mut seen, &mut walk);
+    for parent in parents(user_nodes, Some(primary_group), groups, now, weight_cache) {
+        visit(parent, groups, ctx, now, weight_cache, &mut seen, &mut walk);
     }
     walk
 }
 
+/// Look up or compute a group's weight once per resolution pass.
+fn cached_group_weight(cache: &mut HashMap<String, i32>, groups: &GroupTable, name: &str, now: i64) -> i32 {
+    if let Some(&weight) = cache.get(name) {
+        return weight;
+    }
+    let weight = group_weight(groups.get(name).map(Vec::as_slice).unwrap_or(&[]), now);
+    cache.insert(name.to_string(), weight);
+    weight
+}
+
 /// The highest `weight.<n>` among the group's unexpired weight nodes, regardless of context or value (default 0).
 fn group_weight(rows: &[PermNode], now: i64) -> i32 {
-    distinct(rows.iter())
+    // Only weight nodes can collide on a `weight.<n>` key in `distinct`, so pre-filtering
+    // avoids hashing all non-weight permission rows.
+    distinct(rows.iter().filter(|n| matches!(n.kind, NodeKind::Weight(_))))
         .into_iter()
         .filter(|n| n.live(now))
         .filter_map(|n| match n.kind {
@@ -538,7 +562,44 @@ fn parse_weight(lowercase_permission: &str) -> Option<i32> {
     lowercase_permission.strip_prefix("weight.").and_then(|rest| rest.parse().ok())
 }
 
-/// `<marker><priority>.<text>`: case-insensitive marker; text is kept verbatim.
+/// Unescape `\.`, `\/`, and `\$` sequences in stored prefix/suffix node text.
+fn unescape_meta(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, '.' | '/' | '$') {
+                    out.push(next);
+                    chars.next();
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Escape `.`, `/`, and `$` for canonical prefix/suffix node keys.
+fn escape_meta(text: &str) -> String {
+    if !text.contains(['.', '/', '$']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 4);
+    for c in text.chars() {
+        if matches!(c, '.' | '/' | '$') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `<marker><priority>.<text>`: case-insensitive marker; unescapes `\.`, `\/`, `\$` in text.
 fn parse_meta(permission: &str, marker: &str) -> Option<(i32, String)> {
     if !permission.to_ascii_lowercase().starts_with(marker) {
         return None;
@@ -546,7 +607,7 @@ fn parse_meta(permission: &str, marker: &str) -> Option<(i32, String)> {
     let rest = &permission[marker.len()..];
     let dot = rest.find('.')?;
     let priority: i32 = rest[..dot].parse().ok()?;
-    let text = rest[dot + 1..].to_string();
+    let text = unescape_meta(&rest[dot + 1..]);
     if text.is_empty() { None } else { Some((priority, text)) }
 }
 
@@ -1200,5 +1261,31 @@ mod tests {
         let a = resolve(&[n("x.one", true), n("x.two", false)], &GroupTable::new(), "default", "s", 0);
         let b = resolve(&[n("x.two", false), n("x.one", true)], &GroupTable::new(), "default", "s", 0);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn prefix_and_suffix_unescape_special_characters_and_deduplicate_canonically() {
+        let user = vec![
+            n(r"prefix.10.&7[v1\.0] ", true),
+            n(r"suffix.5. &61\/2 \$VIP \n", true),
+        ];
+        let r = resolve(&user, &GroupTable::new(), "default", "meetups", 0);
+        assert_eq!(r.prefix.as_deref(), Some("&7[v1.0] "));
+        assert_eq!(r.suffix.as_deref(), Some(r" &61/2 $VIP \n"));
+
+        // Escaped and unescaped forms share one canonical key, so a false user copy cancels the group's prefix.
+        let g = groups(&[
+            ("vip", vec![n(r"prefix.10.&aDr\. ", true), n("weight.10", true)]),
+            ("default", vec![n("prefix.1.&7Def ", true), n("weight.1", true)]),
+        ]);
+        let user = vec![n("group.vip", true), n("group.default", true), n("prefix.10.&aDr. ", false)];
+        assert_eq!(resolve(&user, &g, "vip", "meetups", 0).prefix.as_deref(), Some("&7Def "));
+    }
+
+    #[test]
+    fn padded_group_keys_canonicalize_for_deduplication() {
+        let g = groups(&[("vip", vec![n("perk", true)])]);
+        let cancelled = resolve(&[n("group. vip ", true), n("group.vip", false)], &g, "default", "meetups", 0);
+        assert_eq!(cancelled.get("perk"), None);
     }
 }
