@@ -345,6 +345,55 @@ impl Loader {
             .collect();
     }
 
+    /// Set a single player's `(world, dimension-type, gamemode)` context.
+    pub fn set_player_context(&mut self, uuid: &str, world: String, dimension_type: String, gamemode: String) {
+        self.contexts.insert(
+            uuid.to_string(),
+            Context { server: self.server_context.clone(), world, dimension_type, gamemode },
+        );
+    }
+
+    /// Update an already-tracked player's `(world, dimension-type)`, keeping their cached gamemode.
+    /// Returns `false` if no context entry exists yet for `uuid`.
+    pub fn update_player_world(&mut self, uuid: &str, world: String, dimension_type: String) -> bool {
+        let Some(ctx) = self.contexts.get_mut(uuid) else {
+            return false;
+        };
+        ctx.world = world;
+        ctx.dimension_type = dimension_type;
+        true
+    }
+
+    /// Update an already-tracked player's `gamemode`, keeping their cached world/dimension.
+    /// Returns `false` if no context entry exists yet for `uuid`.
+    pub fn update_player_gamemode(&mut self, uuid: &str, gamemode: String) -> bool {
+        let Some(ctx) = self.contexts.get_mut(uuid) else {
+            return false;
+        };
+        ctx.gamemode = gamemode;
+        true
+    }
+
+    /// Re-resolve a single player from cached rows if their context changed or a temp node expired.
+    pub fn rewarm_player(&mut self, uuid: &str, now: i64) -> Option<Publish> {
+        let ctx = self.contexts.get(uuid)?.clone();
+        let needs_rewarm = self.cache.get(uuid).is_some_and(|cached| {
+            cached.ctx != ctx || cached.next_expiry.is_some_and(|exp| now >= exp)
+        });
+        if !needs_rewarm {
+            return None;
+        }
+        if let Some(cached) = self.cache.get_mut(uuid) {
+            cached.ctx = ctx;
+        }
+        self.resolve_cached(uuid, now)
+    }
+
+    /// Earliest upcoming temporary-node expiry timestamp across all cached players, if any.
+    pub fn earliest_cached_expiry(&self) -> Option<i64> {
+        self.cache.values().filter_map(|c| c.next_expiry).min()
+    }
+
     /// The context of `uuid`: its last [`Loader::set_contexts`] entry, else the bare server context.
     fn context_of(&self, uuid: &str) -> Context {
         self.contexts.get(uuid).cloned().unwrap_or_else(|| Context::from(self.server_context.as_str()))
@@ -1041,5 +1090,40 @@ mod tests {
         assert_eq!(alias.primary_calc, PrimaryCalc::Stored);
 
         assert!(Config::parse("server: [unclosed").is_err());
+    }
+
+    #[test]
+    fn event_driven_world_and_gamemode_rewarm_single_player() {
+        let mut loader = Loader::new("meetups");
+        loader.set_player_context(ALICE, "world".into(), "overworld".into(), "survival".into());
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_player(ALICE, None);
+        loader.got_user(
+            ALICE,
+            parse_user(&[
+                vec![Cell::Text("nether.fly".into()), Cell::Int(1), Cell::Text("global".into()), Cell::Text("world_nether".into()), Cell::Int(0), Cell::Text("{}".into())],
+                vec![Cell::Text("creative.wand".into()), Cell::Int(1), Cell::Text("global".into()), Cell::Text("global".into()), Cell::Int(0), Cell::Text(r#"{"gamemode":"creative"}"#.into())],
+            ]),
+        );
+        let init = loader.finish(0);
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].resolved.get("nether.fly"), None);
+        assert_eq!(init[0].resolved.get("creative.wand"), None);
+
+        // DimensionChange to world_nether publishes nether.fly without re-querying.
+        assert!(loader.update_player_world(ALICE, "world_nether".into(), "nether".into()));
+        let pub1 = loader.rewarm_player(ALICE, 0).expect("world change should publish");
+        assert_eq!(pub1.resolved.get("nether.fly"), Some(true));
+        assert_eq!(pub1.resolved.get("creative.wand"), None);
+        assert!(loader.rewarm_player(ALICE, 0).is_none(), "no-op rewarm returns None");
+
+        // GameModeChange to creative publishes both nether.fly and creative.wand.
+        assert!(loader.update_player_gamemode(ALICE, "creative".into()));
+        let pub2 = loader.rewarm_player(ALICE, 0).expect("gamemode change should publish");
+        assert_eq!(pub2.resolved.get("nether.fly"), Some(true));
+        assert_eq!(pub2.resolved.get("creative.wand"), Some(true));
     }
 }
