@@ -12,7 +12,7 @@ use crate::bindings;
 use crate::bindings::Guest;
 use crate::bindings::beichenmc::plugin::commands::CommandSender;
 use crate::bindings::beichenmc::plugin::events::{self, Event, EventKind};
-use crate::bindings::beichenmc::plugin::types::Priority;
+use crate::bindings::beichenmc::plugin::types::{GameMode, Priority};
 use crate::bindings::beichenmc::plugin::{clock, db, log, perms, player, scheduler, server, storage, world};
 use crate::load::{Cell, Loader, Publish, Work, parse_group_names, parse_groups, parse_player, parse_user, undashed, uuid_forms};
 use crate::resolve::{PrimaryCalc, Resolved, dimension_kind};
@@ -20,8 +20,6 @@ use crate::resolve::{PrimaryCalc, Resolved, dimension_kind};
 /// The config file in the plugin's data directory (`plugins/perms/`).
 const CONFIG_FILE: &str = "config.yml";
 const TICKS_PER_SECOND: u32 = 20;
-/// How often a player's world and game mode are compared with the ones their nodes were resolved in.
-const CONTEXT_POLL_TICKS: u32 = TICKS_PER_SECOND;
 const DEFAULT_REFRESH_SECS: u32 = 30;
 /// Group table (`luckperms_groups`); `default` always counts.
 const GROUP_NAMES_SQL: &str = "SELECT name FROM luckperms_groups";
@@ -44,10 +42,10 @@ struct State {
     loader: Loader,
     /// The query each request id answers, until its result is taken.
     in_flight: HashMap<u64, Work>,
+    /// Cached `world_id -> (world_name, dimension_kind)` updated on enable and `WorldLoad`.
+    worlds: HashMap<String, (String, String)>,
     /// The `run-task-timer` that starts a refresh cycle.
     refresh_task: u32,
-    /// The `run-task-timer` that notices a player's world or game mode changing.
-    context_task: u32,
     /// The one-tick poll that submits and takes queries; `Some` while one is scheduled.
     poll_task: Option<u32>,
     /// Set once the host refuses queries because `[db.<name>]` is not configured in `server.toml`.
@@ -60,8 +58,8 @@ impl State {
         Self {
             loader: Loader::new(server_context),
             in_flight: HashMap::new(),
+            worlds: HashMap::new(),
             refresh_task: 0,
-            context_task: 0,
             poll_task: None,
             db_unconfigured: false,
         }
@@ -159,21 +157,23 @@ fn pump() {
                 break;
             }
             Err(e) if e.contains("not configured") => {
-                let (refresh_id, context_id, already_warned) = with_state(|s| {
+                let (refresh_id, already_warned) = with_state(|s| {
                     let was = s.db_unconfigured;
                     s.db_unconfigured = true;
                     for remaining in &owed[i..] {
                         s.loader.failed(remaining);
                     }
-                    (s.refresh_task, s.context_task, was)
+                    (s.refresh_task, was)
                 });
                 if !already_warned {
                     if refresh_id != 0 {
                         scheduler::cancel_task(refresh_id);
                     }
-                    if context_id != 0 {
-                        scheduler::cancel_task(context_id);
-                    }
+                    events::set_listening(EventKind::PlayerJoin, false);
+                    events::set_listening(EventKind::PlayerQuit, false);
+                    events::set_listening(EventKind::DimensionChange, false);
+                    events::set_listening(EventKind::GameModeChange, false);
+                    events::set_listening(EventKind::WorldLoad, false);
                     log::log(
                         log::Level::Warn,
                         &format!("perms: {e}; staying idle until [db.*] is configured and plugin is reloaded"),
@@ -223,28 +223,100 @@ fn pump() {
     }
 }
 
+fn game_mode_name(mode: GameMode) -> &'static str {
+    match mode {
+        GameMode::Survival => "survival",
+        GameMode::Creative => "creative",
+        GameMode::Adventure => "adventure",
+        GameMode::Spectator => "spectator",
+    }
+}
+
+/// Refresh cached `world_id -> (world_name, dimension_kind)` from the host.
+fn refresh_worlds() {
+    let map: HashMap<String, (String, String)> = world::list_worlds()
+        .into_iter()
+        .map(|w| {
+            let kind = dimension_kind(&w.dimension_type).to_string();
+            (w.id, (w.name, kind))
+        })
+        .collect();
+    with_state(|s| s.worlds = map);
+}
+
+fn lookup_world_meta(world_id: &str) -> (String, String) {
+    if let Some(found) = with_state(|s| s.worlds.get(world_id).cloned()) {
+        return found;
+    }
+    refresh_worlds();
+    with_state(|s| s.worlds.get(world_id).cloned()).unwrap_or_default()
+}
+
 /// Every online player's `(uuid, world, dimension-type, gamemode)`, for the world- and context-scoped
 /// nodes. The world is the level name (`world`, `world_nether`).
 fn sync_contexts() {
-    let worlds = world::list_worlds();
+    let worlds: HashMap<String, (String, String)> = world::list_worlds()
+        .into_iter()
+        .map(|w| {
+            let kind = dimension_kind(&w.dimension_type).to_string();
+            (w.id, (w.name, kind))
+        })
+        .collect();
     let players = server::online_players()
         .into_iter()
         .filter_map(|p| {
             let uuid = uuid_forms(&p.uuid)?;
-            let level = worlds.iter().find(|w| w.id == p.world);
-            let name = level.map(|w| w.name.clone()).unwrap_or_default();
-            let kind = level.map(|w| dimension_kind(&w.dimension_type).to_string()).unwrap_or_default();
+            let (name, kind) = worlds.get(&p.world).cloned().unwrap_or_default();
             Some((uuid, name, kind, p.game_mode))
         })
         .collect();
-    with_state(|s| s.loader.set_contexts(players));
+    with_state(|s| {
+        s.worlds = worlds;
+        s.loader.set_contexts(players);
+    });
 }
 
-/// The once-a-second check: a player that changed world or game mode is re-resolved from the loaded rows.
-fn recheck_contexts() {
-    sync_contexts();
+/// Event-driven `DimensionChange` handler: re-resolves only the moved player from cached rows.
+fn on_dimension_change(player_id: &str, to_world: &str) {
+    if with_state(|s| s.db_unconfigured) {
+        return;
+    }
+    let Some(uuid) = uuid_forms(player_id) else {
+        return;
+    };
+    let (name, kind) = lookup_world_meta(to_world);
+    let updated = with_state(|s| s.loader.update_player_world(&uuid, name.clone(), kind.clone()));
+    if !updated {
+        let Some(info) = server::get_player_info(player_id) else {
+            return;
+        };
+        with_state(|s| s.loader.set_player_context(&uuid, name, kind, info.game_mode));
+    }
     let now = clock::now_millis() / 1000;
-    for publish in with_state(|s| s.loader.rewarm(now)) {
+    if let Some(publish) = with_state(|s| s.loader.rewarm_player(&uuid, now)) {
+        publish_snapshot(publish);
+    }
+}
+
+/// Event-driven `GameModeChange` handler: re-resolves only the changed player from cached rows.
+fn on_gamemode_change(player_id: &str, mode: GameMode) {
+    if with_state(|s| s.db_unconfigured) {
+        return;
+    }
+    let Some(uuid) = uuid_forms(player_id) else {
+        return;
+    };
+    let gm = game_mode_name(mode).to_string();
+    let updated = with_state(|s| s.loader.update_player_gamemode(&uuid, gm.clone()));
+    if !updated {
+        let Some(info) = server::get_player_info(player_id) else {
+            return;
+        };
+        let (name, kind) = lookup_world_meta(&info.world);
+        with_state(|s| s.loader.set_player_context(&uuid, name, kind, gm));
+    }
+    let now = clock::now_millis() / 1000;
+    if let Some(publish) = with_state(|s| s.loader.rewarm_player(&uuid, now)) {
         publish_snapshot(publish);
     }
 }
@@ -332,9 +404,6 @@ fn handle_task(task: u32) {
     if with_state(|s| s.refresh_task) == task {
         refresh();
     }
-    if with_state(|s| s.context_task) == task {
-        recheck_contexts();
-    }
     if with_state(|s| s.poll_task) == Some(task) {
         with_state(|s| s.poll_task = None);
         pump();
@@ -347,16 +416,18 @@ impl Guest for Component {
     fn on_enable() {
         events::register(EventKind::PlayerJoin, Priority::Normal, false);
         events::register(EventKind::PlayerQuit, Priority::Normal, false);
+        events::register(EventKind::DimensionChange, Priority::Monitor, false);
+        events::register(EventKind::GameModeChange, Priority::Monitor, false);
+        events::register(EventKind::WorldLoad, Priority::Monitor, false);
         let config = read_config();
         let period = config.refresh_secs * TICKS_PER_SECOND;
         let refresh_task = scheduler::run_task_timer(period, period);
-        let context_task = scheduler::run_task_timer(CONTEXT_POLL_TICKS, CONTEXT_POLL_TICKS);
         *STATE.lock() = Some(State {
             refresh_task,
-            context_task,
             loader: Loader::new(&config.server_context).with_primary_calc(config.primary_calc),
             ..State::new(&config.server_context)
         });
+        refresh_worlds();
         // Players already online (a reload) resolve on the first poll.
         for p in player::online_players() {
             if let Some(uuid) = uuid_forms(&p.player) {
@@ -380,6 +451,18 @@ impl Guest for Component {
             Event::PlayerQuit(e) => {
                 on_quit(&e.player);
                 Event::PlayerQuit(e)
+            }
+            Event::DimensionChange(e) => {
+                on_dimension_change(&e.player, &e.to);
+                Event::DimensionChange(e)
+            }
+            Event::GameModeChange(e) => {
+                on_gamemode_change(&e.player, e.mode);
+                Event::GameModeChange(e)
+            }
+            Event::WorldLoad(e) => {
+                refresh_worlds();
+                Event::WorldLoad(e)
             }
             other => other,
         }
