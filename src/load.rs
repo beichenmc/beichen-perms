@@ -59,6 +59,9 @@ struct Job {
 
 /// Default periodic refresh interval (`refresh-secs`).
 pub const DEFAULT_REFRESH_SECS: u32 = 30;
+/// Maximum disconnected players retained in the bounded offline LRU cache so
+/// reconnects can publish permissions synchronously on tick 0 without unbounded RAM growth.
+pub const DEFAULT_OFFLINE_CACHE_CAP: usize = 512;
 
 /// Plugin configuration (`plugins/perms/config.yml`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +119,13 @@ struct Cached {
     next_expiry: Option<i64>,
 }
 
+/// Disconnected player entry retained in the bounded offline LRU cache.
+struct OfflineCached {
+    cached: Cached,
+    last_resolved: Option<Resolved>,
+    last_used: u64,
+}
+
 pub struct Loader {
     server_context: String,
     groups: Option<GroupTable>,
@@ -137,8 +147,12 @@ pub struct Loader {
     published: HashMap<String, Resolved>,
     /// Every online player's current context, as last reported.
     contexts: HashMap<String, Context>,
-    /// The loaded rows of every resolved player, kept so a context change re-resolves without a query.
+    /// The loaded rows of every resolved online player, kept so a context change re-resolves without a query.
     cache: HashMap<String, Cached>,
+    /// Bounded LRU cache of recently disconnected players' rows & snapshots for tick-0 rejoin publish.
+    offline_cache: HashMap<String, OfflineCached>,
+    offline_cache_cap: usize,
+    lru_clock: u64,
     calc: PrimaryCalc,
 }
 
@@ -162,8 +176,18 @@ impl Loader {
             published: HashMap::new(),
             contexts: HashMap::new(),
             cache: HashMap::new(),
+            offline_cache: HashMap::new(),
+            offline_cache_cap: DEFAULT_OFFLINE_CACHE_CAP,
+            lru_clock: 0,
             calc: PrimaryCalc::default(),
         }
+    }
+
+    /// Override the maximum number of disconnected players retained in the offline LRU cache.
+    #[cfg(test)]
+    pub fn with_offline_cache_cap(mut self, cap: usize) -> Self {
+        self.offline_cache_cap = cap;
+        self
     }
 
     /// Use another `primary-group-calculation` (`plugins/perms/config.yml`).
@@ -421,6 +445,7 @@ impl Loader {
             let Some(job) = self.jobs.remove(&uuid) else { continue };
             let (Part::Done(primary), Part::Done(user)) = (job.player, job.user) else { continue };
             let ctx = self.context_of(&uuid);
+            self.offline_cache.remove(&uuid);
             self.cache.insert(uuid.clone(), Cached { primary, user, ctx, next_expiry: None });
             out.extend(self.resolve_cached(&uuid, now));
         }
@@ -474,12 +499,69 @@ impl Loader {
         Some(Publish { uuid: uuid.to_string(), resolved })
     }
 
-    /// The player left: forget the job and the last publish.
+    /// Eagerly publish a cached permission snapshot on tick 0 of a player's join while
+    /// the async SQL refresh runs in the background.
+    ///
+    /// Restores the player from the bounded offline LRU cache into the active cache and
+    /// re-resolves against the current group table, player context, and timestamp `now`
+    /// (falling back to the last resolved snapshot only if the group table is not loaded yet).
+    pub fn eager_publish_cached(&mut self, uuid: &str, now: i64) -> Option<Publish> {
+        if let Some(entry) = self.offline_cache.remove(uuid) {
+            let mut cached = entry.cached;
+            cached.ctx = self.context_of(uuid);
+            self.cache.insert(uuid.to_string(), cached);
+            if self.groups.is_some() {
+                return self.resolve_cached(uuid, now);
+            }
+            if let Some(resolved) = entry.last_resolved {
+                self.published.insert(uuid.to_string(), resolved.clone());
+                return Some(Publish { uuid: uuid.to_string(), resolved });
+            }
+            return None;
+        }
+        if self.cache.contains_key(uuid) && self.groups.is_some() {
+            let ctx = self.context_of(uuid);
+            if let Some(cached) = self.cache.get_mut(uuid) {
+                cached.ctx = ctx;
+            }
+            return self.resolve_cached(uuid, now);
+        }
+        None
+    }
+
+    /// Number of disconnected players currently retained in the offline LRU cache.
+    #[cfg(test)]
+    pub fn offline_cache_len(&self) -> usize {
+        self.offline_cache.len()
+    }
+
+    /// The player left: drop in-flight work and host-publish tracking, but retain their
+    /// loaded rows & last snapshot in the bounded offline LRU cache so a reconnect can
+    /// publish synchronously on tick 0.
     pub fn forget(&mut self, uuid: &str) {
         self.jobs.remove(uuid);
-        self.published.remove(uuid);
-        self.cache.remove(uuid);
+        let last_resolved = self.published.remove(uuid);
         self.contexts.remove(uuid);
+        if let Some(cached) = self.cache.remove(uuid) {
+            if self.offline_cache_cap > 0 {
+                self.lru_clock = self.lru_clock.wrapping_add(1);
+                let tick = self.lru_clock;
+                self.offline_cache.insert(
+                    uuid.to_string(),
+                    OfflineCached { cached, last_resolved, last_used: tick },
+                );
+                if self.offline_cache.len() > self.offline_cache_cap {
+                    if let Some(oldest) = self
+                        .offline_cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_used)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.offline_cache.remove(&oldest);
+                    }
+                }
+            }
+        }
     }
 
     /// Whether work is still owed or in flight (the poll keeps running while true). A job
@@ -1125,5 +1207,68 @@ mod tests {
         let pub2 = loader.rewarm_player(ALICE, 0).expect("gamemode change should publish");
         assert_eq!(pub2.resolved.get("nether.fly"), Some(true));
         assert_eq!(pub2.resolved.get("creative.wand"), Some(true));
+    }
+
+    #[test]
+    fn disconnect_retains_bounded_lru_and_rejoin_publishes_synchronously() {
+        let bob = "223e4567-e89b-12d3-a456-426614174000";
+        let carol = "323e4567-e89b-12d3-a456-426614174000";
+        let mut loader = Loader::new("uhc").with_offline_cache_cap(2);
+        loader.set_player_context(ALICE, "lobby".into(), "normal".into(), "adventure".into());
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(parse_groups(&[group("mvp", "uhc.donor.join", 1)]));
+        loader.got_group_names(vec!["mvp".into()]);
+        loader.got_player(ALICE, Some("mvp".into()));
+        loader.got_user(ALICE, parse_user(&[user("group.mvp", 1), temp_user("temp.perk", 1, 200)]));
+        let init = loader.finish(100);
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].resolved.get("uhc.donor.join"), Some(true));
+        assert_eq!(init[0].resolved.get("temp.perk"), Some(true));
+
+        // Disconnect moves ALICE into the offline LRU cache; rewarm does not touch offline players.
+        loader.forget(ALICE);
+        assert_eq!(loader.offline_cache_len(), 1);
+        assert!(loader.rewarm(250).is_empty(), "offline player is not rewarmed");
+
+        // Reconnect at t=250 (after temp.perk expired): tick-0 eager publish drops expired node immediately.
+        loader.set_player_context(ALICE, "lobby".into(), "normal".into(), "adventure".into());
+        let eager = loader.eager_publish_cached(ALICE, 250).expect("tick-0 cached publish");
+        assert_eq!(eager.uuid, ALICE);
+        assert_eq!(eager.resolved.get("uhc.donor.join"), Some(true));
+        assert_eq!(eager.resolved.get("temp.perk"), None);
+        assert_eq!(loader.offline_cache_len(), 0);
+
+        // Background SQL refresh with unchanged data does not emit a duplicate snapshot.
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_player(ALICE, Some("mvp".into()));
+        loader.got_user(ALICE, parse_user(&[user("group.mvp", 1), temp_user("temp.perk", 1, 200)]));
+        assert!(loader.finish(250).is_empty(), "unchanged background SQL does not republish");
+
+        // Background SQL refresh with a newly granted permission DOES publish the diff.
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_player(ALICE, Some("mvp".into()));
+        loader.got_user(ALICE, parse_user(&[user("group.mvp", 1), user("uhc.staff", 1)]));
+        let updated = loader.finish(251);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].resolved.get("uhc.staff"), Some(true));
+
+        // Bounded LRU cap (2): disconnecting ALICE, BOB, CAROL evicts ALICE (oldest).
+        for uuid in [bob, carol] {
+            loader.request(uuid);
+            loader.owed();
+            loader.got_player(uuid, None);
+            loader.got_user(uuid, Vec::new());
+            assert_eq!(loader.finish(252).len(), 1);
+        }
+        loader.forget(ALICE);
+        loader.forget(bob);
+        loader.forget(carol);
+        assert_eq!(loader.offline_cache_len(), 2);
+        assert!(loader.eager_publish_cached(ALICE, 253).is_none(), "oldest LRU entry evicted");
+        assert!(loader.eager_publish_cached(bob, 253).is_some(), "recent entry retained");
+        assert!(loader.eager_publish_cached(carol, 253).is_some(), "newest entry retained");
     }
 }

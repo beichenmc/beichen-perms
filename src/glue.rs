@@ -87,7 +87,8 @@ fn read_config() -> Config {
     }
 }
 
-/// `PlayerJoin`: start resolving the player (a non-UUID id cannot be a SQL user key).
+/// `PlayerJoin`: eagerly publish any cached snapshot on tick 0 (eliminating the async join
+/// permission race on reconnects), then start the async SQL refresh in the background.
 fn on_join(player_id: &str) {
     if with_state(|s| s.db_unconfigured) {
         return;
@@ -99,6 +100,15 @@ fn on_join(player_id: &str) {
         );
         return;
     };
+    if let Some(info) = server::get_player_info(player_id) {
+        let (name, kind) = lookup_world_meta(&info.world);
+        with_state(|s| s.loader.set_player_context(&uuid, name, kind, info.game_mode));
+    }
+    let now = clock::now_millis() / 1000;
+    if let Some(publish) = with_state(|s| s.loader.eager_publish_cached(&uuid, now)) {
+        publish_snapshot(publish);
+        sync_expiry_timer(now);
+    }
     with_state(|s| s.loader.request(&uuid));
     pump();
 }
@@ -448,7 +458,7 @@ struct Component;
 
 impl Guest for Component {
     fn on_enable() {
-        events::register(EventKind::PlayerJoin, Priority::Normal, false);
+        events::register(EventKind::PlayerJoin, Priority::Lowest, false);
         events::register(EventKind::PlayerQuit, Priority::Normal, false);
         events::register(EventKind::DimensionChange, Priority::Monitor, false);
         events::register(EventKind::GameModeChange, Priority::Monitor, false);
