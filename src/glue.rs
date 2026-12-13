@@ -8,17 +8,23 @@ use std::collections::HashMap;
 
 use parking_lot::Mutex;
 
+use crate::admin::{
+    Action, CompleteCtx, Holder, LpCaps, WriteOutcome, WritePlan, build_write, check_verdict,
+    classify_write_error, complete as complete_lp, group_info_lines, group_tree_lines, help_lines,
+    parse as parse_lp, user_info_lines, user_tree_lines,
+};
 use crate::bindings;
 use crate::bindings::Guest;
-use crate::bindings::beichenmc::plugin::commands::CommandSender;
+use crate::bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
 use crate::bindings::beichenmc::plugin::events::{self, Event, EventKind};
-use crate::bindings::beichenmc::plugin::types::{GameMode, Priority};
+use crate::bindings::beichenmc::plugin::types::{ChatTarget, GameMode, Priority};
+use crate::db_write_bindings::beichenmc::db_write::db_write as db_write;
 use crate::bindings::beichenmc::plugin::{clock, db, log, perms, player, scheduler, server, storage, world};
 use crate::load::{
     Cell, Config, Loader, Publish, Work, parse_group_names, parse_groups, parse_player, parse_user, undashed,
     uuid_forms,
 };
-use crate::resolve::{Resolved, dimension_kind};
+use crate::resolve::{Resolved, dimension_kind, normalize_group};
 
 /// The config file in the plugin's data directory (`plugins/perms/`).
 const CONFIG_FILE: &str = "config.yml";
@@ -48,6 +54,31 @@ struct State {
     /// Set once the host refuses queries because `[db.<name>]` is not configured in `server.toml`.
     /// Prevents per-join/per-tick log spam and cancels background timers cleanly until reload.
     db_unconfigured: bool,
+    /// `/lp verbose` session toggle: check verdicts are logged while on.
+    verbose: bool,
+    /// Write requests awaiting their `db.take-results` outcome, by shared request id.
+    pending_writes: HashMap<u64, PendingWrite>,
+}
+
+/// One in-flight `/lp` write and where its outcome is reported.
+struct PendingWrite {
+    plan: WritePlan,
+    reply_to: ReplyTarget,
+}
+
+#[derive(Clone)]
+enum ReplyTarget {
+    Console,
+    Player(String),
+}
+
+impl ReplyTarget {
+    fn chat_target(&self) -> ChatTarget {
+        match self {
+            ReplyTarget::Console => ChatTarget::Console,
+            ReplyTarget::Player(id) => ChatTarget::Player(id.clone()),
+        }
+    }
 }
 
 impl State {
@@ -60,6 +91,8 @@ impl State {
             poll_task: None,
             expiry_task: None,
             db_unconfigured: false,
+            verbose: false,
+            pending_writes: HashMap::new(),
         }
     }
 }
@@ -133,6 +166,27 @@ fn refresh() {
     pump();
 }
 
+/// Re-read the affected holder after a write (confirmed, or possibly applied):
+/// a fresh-generation job supersedes any pre-write read still in flight, so a
+/// stale answer can never publish over the new state. Offline user targets are
+/// never loaded into the online cache/published map — their retained offline
+/// LRU entry is evicted so their next join fetches fresh rows from the DB.
+fn refresh_after_write(plan: &WritePlan) {
+    let online: Vec<String> = player::online_players()
+        .iter()
+        .filter_map(|p| uuid_forms(&p.player))
+        .collect();
+    match &plan.refresh_user {
+        Some(uuid) => {
+            let is_online = online.iter().any(|u| u == uuid);
+            with_state(|s| s.loader.refresh_user(uuid, is_online));
+        }
+        None => {
+            with_state(|s| s.loader.refresh(&online));
+        }
+    }
+}
+
 /// Submit the owed queries, take the finished ones, publish the changed resolutions, and keep
 /// one poll tick scheduled while work is still pending.
 fn pump() {
@@ -191,6 +245,56 @@ fn pump() {
     }
 
     for result in db::take_results() {
+        if let Some(write) = with_state(|s| s.pending_writes.remove(&result.request_id)) {
+            match result.outcome {
+                db::DbOutcome::Rows(_) => {
+                    reply_lines(&write.reply_to, &[format!("Hecho: {}.", write.plan.description)]);
+                    if with_state(|s| s.verbose) {
+                        log::log(
+                            log::Level::Info,
+                            &format!("perms verbose write ok: {} ({})", write.plan.description, write.plan.statement),
+                        );
+                    }
+                    refresh_after_write(&write.plan);
+                }
+                db::DbOutcome::Error(e) => {
+                    log::log(log::Level::Warn, &format!("perms: write `{}` failed: {e}", write.plan.statement));
+                    match classify_write_error(&e) {
+                        WriteOutcome::NotApplied => {
+                            // The server replied (e.g. a procedure SIGNAL refusal,
+                            // rolled back in its transaction): nothing committed.
+                            reply_lines(
+                                &write.reply_to,
+                                &[format!(
+                                    "No se aplicó ningún cambio ({}): rechazo del servidor ({e}). La base de datos no quedó modificada.",
+                                    write.plan.description
+                                )],
+                            );
+                        }
+                        WriteOutcome::Uncertain => {
+                            // Timeout/interruption: the statement may have committed
+                            // on the server. Never claim "nothing changed"; re-read
+                            // the holder so snapshots follow whatever did commit.
+                            if with_state(|s| s.verbose) {
+                                log::log(
+                                    log::Level::Info,
+                                    &format!("perms verbose write uncertain: {} ({e})", write.plan.description),
+                                );
+                            }
+                            reply_lines(
+                                &write.reply_to,
+                                &[format!(
+                                    "Resultado incierto ({}): no llegó confirmación y el cambio PUEDE haberse aplicado. Se está verificando el estado actual; compruébalo (/lp ... info) antes de repetirlo.",
+                                    write.plan.description
+                                )],
+                            );
+                            refresh_after_write(&write.plan);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let Some(work) = with_state(|s| s.in_flight.remove(&result.request_id)) else {
             continue;
         };
@@ -219,7 +323,7 @@ fn pump() {
     }
     sync_expiry_timer(now);
 
-    let busy = with_state(|s| s.loader.busy() || !s.in_flight.is_empty());
+    let busy = with_state(|s| s.loader.busy() || !s.in_flight.is_empty() || !s.pending_writes.is_empty());
     if busy && with_state(|s| s.poll_task.is_none()) {
         let task = scheduler::run_task_later(1);
         with_state(|s| s.poll_task = Some(task));
@@ -355,12 +459,376 @@ fn on_gamemode_change(player_id: &str, mode: GameMode) {
     sync_expiry_timer(now);
 }
 
+const LP_LABELS: [&str; 6] = ["lp", "luckperms", "perm", "perms", "permission", "permissions"];
+
+fn sender_id(sender: &CommandSender) -> String {
+    sender.player.clone().unwrap_or_else(|| sender.name.clone())
+}
+
+fn reply_target(sender: &CommandSender) -> ReplyTarget {
+    if matches!(sender.kind, SenderKind::Console) {
+        ReplyTarget::Console
+    } else {
+        ReplyTarget::Player(sender_id(sender))
+    }
+}
+
+fn reply_lines(target: &ReplyTarget, lines: &[String]) {
+    let chat = target.chat_target();
+    for line in lines {
+        server::send_chat(&chat, &serde_json::json!({ "text": line }).to_string());
+    }
+}
+
+/// The sender's three `/lp` nodes through the host API: explicit verdicts
+/// (snapshot/cache) win, the manifest `op` defaults cover operators with
+/// no explicit verdict — never a manual op override, which would beat an
+/// explicit deny. Console holds all three.
+fn lp_caps(sender: &CommandSender) -> LpCaps {
+    if matches!(sender.kind, SenderKind::Console) {
+        return LpCaps { admin: true, inspect: true, verbose: true };
+    }
+    let id = sender_id(sender);
+    LpCaps {
+        admin: player::has_permission(&id, "perms.admin"),
+        inspect: player::has_permission(&id, "perms.inspect"),
+        verbose: player::has_permission(&id, "perms.verbose"),
+    }
+}
+
+fn schedule_poll() {
+    if with_state(|s| s.poll_task.is_none()) {
+        let task = scheduler::run_task_later(1);
+        with_state(|s| s.poll_task = Some(task));
+    }
+}
+
+/// `(uuid, name)` for every online player, dissolved UUIDs kept dashed.
+fn online_uuid_names() -> Vec<(String, String)> {
+    server::online_players()
+        .into_iter()
+        .map(|p| (uuid_forms(&p.uuid).unwrap_or(p.uuid), p.name))
+        .collect()
+}
+
+fn resolve_lp_holder(is_user: bool, raw: &str, online: &[(String, String)]) -> Result<Holder, String> {
+    if is_user {
+        if let Some(uuid) = uuid_forms(raw) {
+            let name = online
+                .iter()
+                .find(|(u, _)| u == &uuid)
+                .map(|(_, n)| n.clone());
+            return Ok(Holder::User { uuid, name });
+        }
+        if let Some((uuid, name)) = online.iter().find(|(_, n)| n.eq_ignore_ascii_case(raw)) {
+            return Ok(Holder::User { uuid: uuid.clone(), name: Some(name.clone()) });
+        }
+        Err(format!("Jugador no encontrado: {raw}. Debe estar conectado, o usa su UUID."))
+    } else {
+        let name = normalize_group(raw);
+        if with_state(|s| s.loader.group_exists(&name)) {
+            Ok(Holder::Group { name })
+        } else {
+            Err(format!("Grupo no encontrado: {name}."))
+        }
+    }
+}
+
+fn user_admin_data(uuid: &str) -> (Vec<crate::resolve::PermNode>, Resolved, Option<crate::resolve::GroupTable>, crate::resolve::Context) {
+    with_state(|s| {
+        (
+            s.loader.user_rows(uuid).map(<[crate::resolve::PermNode]>::to_vec).unwrap_or_default(),
+            s.loader.resolved_for(uuid).cloned().unwrap_or_default(),
+            s.loader.groups_table(),
+            s.loader.context_for(uuid),
+        )
+    })
+}
+
+fn check_lines(holder: &Holder, node: &str, now: i64) -> Vec<String> {
+    let (verdict, kind, suffix) = match holder {
+        Holder::User { uuid, .. } => {
+            let resolved = with_state(|s| s.loader.resolved_for(uuid).cloned().unwrap_or_default());
+            let verdict = check_verdict(&resolved.nodes, node);
+            let kind = match (verdict, resolved.get(node)) {
+                (Some(_), Some(v)) if Some(v) == verdict => "exacto",
+                (Some(_), _) => "comodín",
+                _ => "sin establecer",
+            };
+            (verdict, kind, String::new())
+        }
+        Holder::Group { name } => {
+            let (rows, ctx) = with_state(|s| {
+                (
+                    s.loader.group_rows(name).map(<[crate::resolve::PermNode]>::to_vec).unwrap_or_default(),
+                    crate::resolve::Context::from(s.loader.context_for("").server.as_str()),
+                )
+            });
+            let nodes = crate::resolve::resolve_group_own_nodes(&rows, &ctx, now);
+            let verdict = check_verdict(&nodes, node);
+            let kind = if verdict.is_some() { "en el grupo" } else { "sin establecer" };
+            (verdict, kind, " (grupo, sin herencia)".to_string())
+        }
+    };
+    if with_state(|s| s.verbose) {
+        log::log(
+            log::Level::Info,
+            &format!("perms verbose check: {} {} = {:?} ({kind}{suffix})", holder.label(), node, verdict),
+        );
+    }
+    let text = match verdict {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "sin establecer",
+    };
+    vec![format!("{node} en {}: {text}{suffix}", holder.label())]
+}
+
+fn write_precheck(action: &Action) -> Result<(), String> {
+    match action {
+        Action::GroupCreate { name } => {
+            if with_state(|s| s.loader.group_exists(name)) {
+                Err(format!("El grupo {name} ya existe."))
+            } else {
+                Ok(())
+            }
+        }
+        Action::GroupDelete { name } if name == "default" => {
+            Err("El grupo default no se puede borrar.".into())
+        }
+        Action::ParentAdd { group, .. } | Action::ParentSet { group, .. } => {
+            if with_state(|s| s.loader.group_exists(group)) {
+                Ok(())
+            } else {
+                Err(format!("Grupo no encontrado: {group}."))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn handle_lp_write(sender: &CommandSender, action: &Action) {
+    let target = reply_target(sender);
+    if let Err(e) = write_precheck(action) {
+        reply_lines(&target, &[e]);
+        return;
+    }
+    let Some(plan) = build_write(action) else {
+        reply_lines(&target, &["Acción de escritura no reconocida.".to_string()]);
+        return;
+    };
+    match db_write::execute(plan.statement, &plan.params) {
+        Ok(id) => {
+            with_state(|s| {
+                s.pending_writes.insert(id, PendingWrite { plan: plan.clone(), reply_to: target.clone() });
+            });
+            reply_lines(&target, &[format!("Solicitud registrada: {}. Se aplicará al confirmarse.", plan.description)]);
+            schedule_poll();
+        }
+        Err(e) => {
+            // execute() refused before queueing: definitively nothing ran.
+            log::log(log::Level::Warn, &format!("perms: write `{}` refused: {e}", plan.statement));
+            let hint = if e.contains("in flight") {
+                "Hay demasiadas consultas en curso; inténtalo de nuevo en unos segundos."
+            } else {
+                "La autoridad de escritura db-write no está disponible para este plugin."
+            };
+            reply_lines(
+                &target,
+                &[format!("Escritura denegada ({e}): {hint} No se ha modificado nada.")],
+            );
+        }
+    }
+}
+
+fn handle_lp(sender: &CommandSender, args: &[String]) {
+    let target = reply_target(sender);
+    // Root gate first (the same gate that hides the command tree): a
+    // sender with none of the three nodes is refused before parsing, so
+    // no subcommand — `info`/`help` included — answers, and no holder
+    // existence leaks through parse errors.
+    let caps = lp_caps(sender);
+    if let Some(gate) = caps.pre_parse_gate(args) {
+        reply_lines(&target, &[gate.message().into()]);
+        return;
+    }
+    let now = clock::now_millis() / 1000;
+    let online = online_uuid_names();
+    let mut resolver = |is_user: bool, raw: &str| resolve_lp_holder(is_user, raw, &online);
+    let action = match parse_lp(args, now, &mut resolver) {
+        Ok(action) => action,
+        Err(e) => {
+            reply_lines(&target, &[e, "Escribe /lp help para la sintaxis.".into()]);
+            return;
+        }
+    };
+    if let Some(gate) = caps.gate(&action) {
+        reply_lines(&target, &[gate.message().into()]);
+        return;
+    }
+    match &action {
+        Action::Help => reply_lines(&target, &help_lines()),
+        Action::Info => {
+            let groups = with_state(|s| s.loader.group_names().len());
+            reply_lines(
+                &target,
+                &[
+                    format!("perms {} — resolver SQL de permisos + administración /lp.", env!("CARGO_PKG_VERSION")),
+                    format!("Grupos cargados: {groups}."),
+                    "Lectura: db.query (solo SELECT). Escritura: statements con nombre vía db-write (conexión separada).".into(),
+                ],
+            );
+        }
+        Action::Sync => {
+            refresh();
+            reply_lines(&target, &["Recarga de permisos solicitada.".into()]);
+        }
+        Action::Editor(holder) => {
+            // Local editor substitute: no web backend and no network — render the
+            // holder's current state from the loaded cache and point at the /lp
+            // editing subcommands that apply changes in place.
+            let mut lines = vec![
+                "Editor local (sin backend web): estado actual en este servidor.".to_string(),
+                "Edita sin salir del juego: permission set|unset, parent add|remove|set, /lp tree.".to_string(),
+            ];
+            let sender_holder = || {
+                let sid = sender_id(sender);
+                uuid_forms(&sid)
+                    .map(|uuid| (uuid, sender.name.clone()))
+                    .or_else(|| online.iter().find(|(_, n)| n.eq_ignore_ascii_case(&sender.name)).cloned())
+            };
+            match holder {
+                Some(Holder::User { uuid, name }) => {
+                    let (rows, resolved, _, ctx) = user_admin_data(uuid);
+                    let display = name.as_deref().unwrap_or(uuid);
+                    lines.extend(user_info_lines(display, uuid, &rows, &resolved, &ctx, now));
+                }
+                Some(Holder::Group { name }) => {
+                    let rows = with_state(|s| s.loader.group_rows(name).map(<[crate::resolve::PermNode]>::to_vec).unwrap_or_default());
+                    lines.extend(group_info_lines(name, &rows, now));
+                }
+                None => match sender_holder() {
+                    Some((uuid, name)) => {
+                        let (rows, resolved, _, ctx) = user_admin_data(&uuid);
+                        lines.extend(user_info_lines(&name, &uuid, &rows, &resolved, &ctx, now));
+                    }
+                    None => lines.push("La consola no tiene resumen propio: usa /lp editor user <jugador> o /lp editor group <grupo>.".into()),
+                },
+            }
+            reply_lines(&target, &lines);
+        }
+        Action::Verbose(set) => {
+            let next = with_state(|s| {
+                s.verbose = set.unwrap_or(!s.verbose);
+                s.verbose
+            });
+            let detail = if next {
+                "Las comprobaciones /lp check y el resultado de las escrituras se registrarán en el log del servidor."
+            } else {
+                "Las comprobaciones ya no se registrarán en el log del servidor."
+            };
+            reply_lines(
+                &target,
+                &[format!("Verbose {}", if next { "activado" } else { "desactivado" }), detail.to_string()],
+            );
+            log::log(
+                log::Level::Info,
+                &format!("perms verbose {} (solicitado por {})", if next { "on" } else { "off" }, sender.name),
+            );
+        }
+        Action::TreeSender => {
+            let sid = sender_id(sender);
+            let found = uuid_forms(&sid)
+                .map(|uuid| (uuid, sender.name.clone()))
+                .or_else(|| online.iter().find(|(_, n)| n.eq_ignore_ascii_case(&sender.name)).cloned());
+            match found {
+                Some((uuid, name)) => {
+                    let (rows, resolved, groups, ctx) = user_admin_data(&uuid);
+                    match groups {
+                        Some(groups) => reply_lines(&target, &user_tree_lines(&name, &rows, &groups, &resolved, &ctx, now)),
+                        None => reply_lines(&target, &["La tabla de grupos aún no se ha cargado.".into()]),
+                    }
+                }
+                None => reply_lines(
+                    &target,
+                    &["La consola no tiene árbol propio: usa /lp tree user <jugador> o /lp tree group <grupo>.".into()],
+                ),
+            }
+        }
+        Action::UserInfo(Holder::User { uuid, name }) => {
+            let (rows, resolved, _, ctx) = user_admin_data(uuid);
+            let display = name.as_deref().unwrap_or(uuid);
+            reply_lines(&target, &user_info_lines(display, uuid, &rows, &resolved, &ctx, now));
+        }
+        Action::UserTree(Holder::User { uuid, name }) => {
+            let (rows, resolved, groups, ctx) = user_admin_data(uuid);
+            let display = name.as_deref().unwrap_or(uuid);
+            match groups {
+                Some(groups) => reply_lines(&target, &user_tree_lines(display, &rows, &groups, &resolved, &ctx, now)),
+                None => reply_lines(&target, &["La tabla de grupos aún no se ha cargado.".into()]),
+            }
+        }
+        Action::GroupInfo(Holder::Group { name }) => {
+            let rows = with_state(|s| s.loader.group_rows(name).map(<[crate::resolve::PermNode]>::to_vec).unwrap_or_default());
+            reply_lines(&target, &group_info_lines(name, &rows, now));
+        }
+        Action::GroupTree(Holder::Group { name }) => {
+            let groups = with_state(|s| s.loader.groups_table());
+            match groups {
+                Some(groups) => {
+                    let rows = groups.get(name).cloned().unwrap_or_default();
+                    let ctx = crate::resolve::Context::from(
+                        with_state(|s| s.loader.context_for("")).server.as_str(),
+                    );
+                    reply_lines(&target, &group_tree_lines(name, &rows, &groups, &ctx, now));
+                }
+                None => reply_lines(&target, &["La tabla de grupos aún no se ha cargado.".into()]),
+            }
+        }
+        Action::Check { holder, node } => reply_lines(&target, &check_lines(holder, node, now)),
+        _ => handle_lp_write(sender, &action),
+    }
+}
+
+fn completion_node_keys(args: &[String], online: &[(String, String)]) -> Vec<String> {
+    if args.len() < 2 {
+        return Vec::new();
+    }
+    let prior: Vec<String> = args[..args.len() - 1].iter().map(|s| s.to_ascii_lowercase()).collect();
+    let raw_prior: Vec<String> = args[..args.len() - 1].to_vec();
+    let keys_for_user = |raw: &str| -> Vec<String> {
+        let uuid = uuid_forms(raw)
+            .or_else(|| online.iter().find(|(_, n)| n.eq_ignore_ascii_case(raw)).map(|(u, _)| u.clone()));
+        match uuid {
+            Some(uuid) => with_state(|s| match s.loader.resolved_for(&uuid) {
+                Some(resolved) => resolved.nodes.iter().map(|(k, _)| k.clone()).collect(),
+                None => s.loader.user_rows(&uuid).map(|rows| rows.iter().map(|r| r.key().to_string()).collect()).unwrap_or_default(),
+            }),
+            None => Vec::new(),
+        }
+    };
+    match prior.first().map(String::as_str) {
+        Some("check") if prior.len() >= 2 => keys_for_user(&raw_prior[1]),
+        Some("user") if prior.len() >= 2 => keys_for_user(&raw_prior[1]),
+        Some("group") if prior.len() >= 2 => {
+            let name = normalize_group(&raw_prior[1]);
+            with_state(|s| {
+                s.loader
+                    .group_rows(&name)
+                    .map(|rows| rows.iter().map(|r| r.key().to_string()).collect())
+                    .unwrap_or_default()
+            })
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn statement(work: &Work) -> (String, Vec<db::DbValue>) {
     match work {
-        Work::Groups => (GROUPS_SQL.to_string(), Vec::new()),
-        Work::GroupNames => (GROUP_NAMES_SQL.to_string(), Vec::new()),
-        Work::Player(uuid) => (PLAYER_SQL.to_string(), uuid_params(uuid)),
-        Work::User(uuid) => (USER_SQL.to_string(), uuid_params(uuid)),
+        Work::Groups(_) => (GROUPS_SQL.to_string(), Vec::new()),
+        Work::GroupNames(_) => (GROUP_NAMES_SQL.to_string(), Vec::new()),
+        Work::Player(uuid, _) => (PLAYER_SQL.to_string(), uuid_params(uuid)),
+        Work::User(uuid, _) => (USER_SQL.to_string(), uuid_params(uuid)),
     }
 }
 
@@ -374,10 +842,10 @@ fn uuid_params(dashed: &str) -> Vec<db::DbValue> {
 
 fn describe(work: &Work) -> &'static str {
     match work {
-        Work::Groups => "group table query",
-        Work::GroupNames => "group list query",
-        Work::Player(_) => "player query",
-        Work::User(_) => "permission query",
+        Work::Groups(_) => "group table query",
+        Work::GroupNames(_) => "group list query",
+        Work::Player(..) => "player query",
+        Work::User(..) => "permission query",
     }
 }
 
@@ -399,10 +867,10 @@ fn cells(rows: Vec<Vec<db::DbValue>>) -> Vec<Vec<Cell>> {
 
 fn apply(loader: &mut Loader, work: &Work, rows: &[Vec<Cell>]) {
     match work {
-        Work::Groups => loader.got_groups(parse_groups(rows)),
-        Work::GroupNames => loader.got_group_names(parse_group_names(rows)),
-        Work::Player(uuid) => loader.got_player(uuid, parse_player(rows)),
-        Work::User(uuid) => loader.got_user(uuid, parse_user(rows)),
+        Work::Groups(generation) => loader.got_groups_gen(*generation, parse_groups(rows)),
+        Work::GroupNames(generation) => loader.got_group_names_gen(*generation, parse_group_names(rows)),
+        Work::Player(uuid, generation) => loader.got_player_gen(uuid, *generation, parse_player(rows)),
+        Work::User(uuid, generation) => loader.got_user_gen(uuid, *generation, parse_user(rows)),
     }
 }
 
@@ -426,6 +894,10 @@ fn publish_snapshot(publish: Publish) {
         weight,
     };
     if !perms::set_player_perms(&uuid, Some(&snapshot)) {
+        let still_online = player::online_players()
+            .iter()
+            .any(|p| uuid_forms(&p.player).as_deref() == Some(uuid.as_str()));
+        with_state(|s| s.loader.publish_refused(&uuid, still_online));
         log::log(
             log::Level::Warn,
             &format!("perms: snapshot for {uuid} refused (offline, or the bounds were exceeded)"),
@@ -523,12 +995,33 @@ impl Guest for Component {
         }
     }
 
-    fn on_command(_sender: CommandSender, _label: String, _args: Vec<String>) -> bool {
-        false
+    fn on_command(sender: CommandSender, label: String, args: Vec<String>) -> bool {
+        if !LP_LABELS.contains(&label.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+        handle_lp(&sender, &args);
+        true
     }
 
-    fn on_tab_complete(_sender: CommandSender, _label: String, _args: Vec<String>) -> Vec<String> {
-        Vec::new()
+    fn on_tab_complete(sender: CommandSender, label: String, args: Vec<String>) -> Vec<String> {
+        if !LP_LABELS.contains(&label.to_ascii_lowercase().as_str()) {
+            return Vec::new();
+        }
+        let caps = lp_caps(&sender);
+        let can_inspect = caps.can_inspect();
+        let can_verbose = caps.can_verbose();
+        let can_admin = caps.admin;
+        let needs_targets = can_inspect && args.len() > 1;
+        let online = if needs_targets { online_uuid_names() } else { Vec::new() };
+        let ctx = CompleteCtx {
+            can_inspect,
+            can_admin,
+            can_verbose,
+            online_names: online.iter().map(|(_, n)| n.clone()).collect(),
+            group_names: if needs_targets { with_state(|s| s.loader.group_names()) } else { Vec::new() },
+            node_keys: if needs_targets { completion_node_keys(&args, &online) } else { Vec::new() },
+        };
+        complete_lp(&args, &ctx)
     }
 
     fn on_task(task: u32) {

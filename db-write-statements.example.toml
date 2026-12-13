@@ -1,0 +1,57 @@
+# Canonical operator configuration for the perms guest's write authority.
+#
+# Copy the section below into server.toml. The guest can only call these
+# exact named, parameterized statements through the `db-write` host import;
+# it cannot register statements, choose SQL, or run arbitrary queries on
+# this connection. `write_plugin` binds the connection to this one guest
+# and must match the deployed `.wasm` filename stem (`"perms"` for default
+# `perms.wasm`, or `"luckperms"` when staged as `luckperms.wasm`); the host
+# refuses the statements for every other plugin, and this connection is
+# never reachable via db.query.
+#
+# PREREQUISITE (install once, as DBA, in the luckperms database):
+#   mariadb <db> < sql/write-procedures.sql
+# It creates the beichen_perms_* SECURITY INVOKER procedures plus the
+# beichen_permission_revision(id=1, revision) single-row counter. Every
+# effective write bumps `revision` inside the same transaction, before
+# COMMIT, so readers (backend loader / proxy) can poll that one row and
+# reload only when it changes (and only advance their watermark after a
+# reload that observes a stable revision). No-op writes do not bump it.
+#
+# Why CALLs for set/parent-set/group-delete: the luckperms permission
+# tables have no unique key on (holder, permission, server, world,
+# contexts), so a plain INSERT cannot replace an existing grant/deny. The
+# procedures serialize per holder (GET_LOCK), then DELETE+INSERT (or the
+# parent-set / group-delete equivalent) in ONE transaction — one prepared
+# statement as far as the host/driver is concerned, no result sets emitted.
+# A rejected call (SIGNAL) rolls back: the guest can truthfully say that
+# nothing changed. A timeout is NOT proof of that (see guest messages).
+#
+# Use a dedicated, restricted MySQL user for `luckperms-write`:
+#   EXECUTE on the beichen_perms_* procedures (SECURITY INVOKER checks the
+#   caller's privileges), SELECT/INSERT/UPDATE/DELETE on luckperms_* and
+#   SELECT/INSERT/UPDATE on beichen_permission_revision — nothing else,
+# separate from the read-only user behind `[db.luckperms]`.
+#
+# [db.luckperms-write]
+# url_file = "/etc/beichenmc/secrets/luckperms-write.url"
+# # Must match the deployed .wasm filename stem ("perms" for perms.wasm,
+# # or "luckperms" if staged/renamed as luckperms.wasm).
+# write_plugin = "perms"
+#
+# [db.luckperms-write.statements]
+# user_permission_set = "CALL beichen_perms_set_user_permission(?, ?, ?, ?, ?, ?, ?)"
+# user_permission_unset = "CALL beichen_perms_unset_user_permission(?, ?, ?, ?, ?)"
+# group_permission_set = "CALL beichen_perms_set_group_permission(?, ?, ?, ?, ?, ?, ?)"
+# group_permission_unset = "CALL beichen_perms_unset_group_permission(?, ?, ?, ?, ?)"
+# group_create = "CALL beichen_perms_create_group(?)"
+# group_delete = "CALL beichen_perms_delete_group(?)"
+# user_parent_set = "CALL beichen_perms_set_user_parent(?, ?, ?)"
+#
+# Parameter order (all values are bound as strings by the host):
+#   user_permission_set:    uuid, permission, value (1/0), server, world, expiry (unix secs, 0=permanent), contexts JSON
+#   user_permission_unset:  uuid, permission, server, world, contexts JSON
+#   group_permission_set:   group, permission, value (1/0), server, world, expiry (unix secs, 0=permanent), contexts JSON
+#   group_permission_unset: group, permission, server, world, contexts JSON
+#   group_create/group_delete: group
+#   user_parent_set:        uuid, username (empty if offline/unknown), group (sole global parent + stored primary group)

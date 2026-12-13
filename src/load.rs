@@ -14,12 +14,15 @@ use std::collections::{BTreeMap, HashMap};
 use crate::resolve::{Context, GroupTable, PermNode, PrimaryCalc, Resolved, normalize_group, resolve_with};
 
 /// One query the loader owes the database. Players are keyed by their dashed UUID.
+/// The `u64` is the generation the query was issued in (refresh cycle for the
+/// group table, per-player job for player rows): a result whose generation no
+/// longer matches is stale and dropped, never published over fresher data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Work {
-    Groups,
-    GroupNames,
-    Player(String),
-    User(String),
+    Groups(u64),
+    GroupNames(u64),
+    Player(String, u64),
+    User(String, u64),
 }
 
 /// A changed resolution for one player, to publish with `perms.set-player-perms`.
@@ -55,6 +58,8 @@ impl<T> Part<T> {
 struct Job {
     player: Part<Option<String>>,
     user: Part<Vec<PermNode>>,
+    /// Generation of this job; results stamped with any other generation are stale.
+    generation: u64,
 }
 
 /// Default periodic refresh interval (`refresh-secs`).
@@ -142,6 +147,10 @@ pub struct Loader {
     names_failed: bool,
     /// `groups` was built without the group list (see [`Loader::commit_groups`]).
     fallback: bool,
+    /// Generation of the current group-table refresh cycle.
+    cycle: u64,
+    /// Next per-player job generation (monotonic, never 0).
+    next_job_gen: u64,
     notes: Vec<String>,
     jobs: BTreeMap<String, Job>,
     published: HashMap<String, Resolved>,
@@ -171,6 +180,8 @@ impl Loader {
             pending_names: None,
             names_failed: false,
             fallback: false,
+            cycle: 0,
+            next_job_gen: 1,
             notes: Vec::new(),
             jobs: BTreeMap::new(),
             published: HashMap::new(),
@@ -196,26 +207,92 @@ impl Loader {
         self
     }
 
-    /// Start resolving `uuid` (a join, or a player of a refresh). A job already in
-    /// flight is kept as it is.
+    fn alloc_job_gen(&mut self) -> u64 {
+        let generation = self.next_job_gen;
+        self.next_job_gen = self.next_job_gen.wrapping_add(1);
+        if self.next_job_gen == 0 {
+            self.next_job_gen = 1;
+        }
+        generation
+    }
+
+    /// Current group-table cycle generation (tests that hand-build [`Work`]).
+    #[cfg(test)]
+    pub(crate) fn cycle_gen(&self) -> u64 {
+        self.cycle
+    }
+
+    /// Current job generation for `uuid`, if a job exists (tests).
+    #[cfg(test)]
+    pub(crate) fn job_gen(&self, uuid: &str) -> Option<u64> {
+        self.jobs.get(uuid).map(|job| job.generation)
+    }
+
+    /// Start resolving `uuid` (a join). A job already in flight is kept as it is.
     pub fn request(&mut self, uuid: &str) {
         if self.groups.is_none() {
             self.groups_owed = true;
             self.names_owed = true;
         }
-        self.jobs.entry(uuid.to_string()).or_insert(Job { player: Part::Owed, user: Part::Owed });
+        if !self.jobs.contains_key(uuid) {
+            let generation = self.alloc_job_gen();
+            self.jobs.insert(uuid.to_string(), Job { player: Part::Owed, user: Part::Owed, generation });
+        }
+    }
+
+    /// Handle post-write invalidation for one user: if currently online, queue a
+    /// fresh-generation DB reload; if offline, evict any retained offline LRU entry
+    /// so their next join fetches fresh rows without polluting online `cache`/`published`.
+    pub fn refresh_user(&mut self, uuid: &str, online: bool) {
+        if online {
+            self.request_fresh(uuid);
+        } else {
+            self.offline_cache.remove(uuid);
+        }
+    }
+
+    /// Handle a refused `perms::set_player_perms` publish (player went offline
+    /// before the async query landed, or snapshot bounds were exceeded): clear
+    /// `published` so the next join/refresh is never suppressed as "unchanged",
+    /// and drop active online state when the player is offline.
+    pub fn publish_refused(&mut self, uuid: &str, still_online: bool) {
+        self.published.remove(uuid);
+        if !still_online {
+            self.jobs.remove(uuid);
+            self.cache.remove(uuid);
+            self.contexts.remove(uuid);
+        }
+    }
+
+    /// Start a fresh resolution of `uuid`, discarding any in-flight job: answers
+    /// to the discarded generation are dropped as stale on arrival. Used after a
+    /// write (and by [`Loader::refresh`]) so a pre-write read can never publish
+    /// over the post-write state.
+    pub fn request_fresh(&mut self, uuid: &str) {
+        if self.groups.is_none() {
+            self.groups_owed = true;
+            self.names_owed = true;
+        }
+        let generation = self.alloc_job_gen();
+        self.jobs.insert(uuid.to_string(), Job { player: Part::Owed, user: Part::Owed, generation });
     }
 
     /// The periodic cycle: reload the group table and re-resolve every online player.
+    /// Bumping the cycle invalidates every in-flight group-table and player
+    /// answer from earlier cycles; the new queries are owed again even if the
+    /// previous cycle never answered.
     pub fn refresh(&mut self, online: &[String]) {
         // A new cycle: halves still pending from the last one are dropped, never mixed with this cycle's.
         self.pending_groups = None;
         self.pending_names = None;
         self.names_failed = false;
+        self.cycle = self.cycle.wrapping_add(1);
         self.groups_owed = true;
         self.names_owed = true;
+        self.groups_sent = false;
+        self.names_sent = false;
         for uuid in online {
-            self.request(uuid);
+            self.request_fresh(uuid);
         }
     }
 
@@ -226,21 +303,21 @@ impl Loader {
         if self.groups_owed && !self.groups_sent {
             self.groups_owed = false;
             self.groups_sent = true;
-            out.push(Work::Groups);
+            out.push(Work::Groups(self.cycle));
         }
         if self.names_owed && !self.names_sent {
             self.names_owed = false;
             self.names_sent = true;
-            out.push(Work::GroupNames);
+            out.push(Work::GroupNames(self.cycle));
         }
         for (uuid, job) in self.jobs.iter_mut() {
             if matches!(job.player, Part::Owed) {
                 job.player = Part::Sent;
-                out.push(Work::Player(uuid.clone()));
+                out.push(Work::Player(uuid.clone(), job.generation));
             }
             if matches!(job.user, Part::Owed) {
                 job.user = Part::Sent;
-                out.push(Work::User(uuid.clone()));
+                out.push(Work::User(uuid.clone(), job.generation));
             }
         }
         out
@@ -249,22 +326,30 @@ impl Loader {
     /// The host refused `work` (too many queries in flight): it is owed again.
     pub fn requeue(&mut self, work: &Work) {
         match work {
-            Work::Groups => {
-                self.groups_sent = false;
-                self.groups_owed = true;
-            }
-            Work::GroupNames => {
-                self.names_sent = false;
-                self.names_owed = true;
-            }
-            Work::Player(uuid) => {
-                if let Some(job) = self.jobs.get_mut(uuid) {
-                    job.player = Part::Owed;
+            Work::Groups(generation) => {
+                if *generation == self.cycle {
+                    self.groups_sent = false;
+                    self.groups_owed = true;
                 }
             }
-            Work::User(uuid) => {
+            Work::GroupNames(generation) => {
+                if *generation == self.cycle {
+                    self.names_sent = false;
+                    self.names_owed = true;
+                }
+            }
+            Work::Player(uuid, generation) => {
                 if let Some(job) = self.jobs.get_mut(uuid) {
-                    job.user = Part::Owed;
+                    if job.generation == *generation {
+                        job.player = Part::Owed;
+                    }
+                }
+            }
+            Work::User(uuid, generation) => {
+                if let Some(job) = self.jobs.get_mut(uuid) {
+                    if job.generation == *generation {
+                        job.user = Part::Owed;
+                    }
                 }
             }
         }
@@ -274,29 +359,57 @@ impl Loader {
     /// failed player query drops that player's job, so the last publish stays in place.
     pub fn failed(&mut self, work: &Work) {
         match work {
-            Work::Groups => self.groups_sent = false,
-            Work::GroupNames => {
-                self.names_sent = false;
-                self.names_failed = true;
-                self.commit_groups();
+            Work::Groups(generation) => {
+                if *generation == self.cycle {
+                    self.groups_sent = false;
+                }
             }
-            Work::Player(uuid) | Work::User(uuid) => {
-                self.jobs.remove(uuid);
+            Work::GroupNames(generation) => {
+                if *generation == self.cycle {
+                    self.names_sent = false;
+                    self.names_failed = true;
+                    self.commit_groups();
+                }
+            }
+            Work::Player(uuid, generation) | Work::User(uuid, generation) => {
+                // A failure of a superseded job must not drop its fresh replacement.
+                if self.jobs.get(uuid).is_some_and(|job| job.generation == *generation) {
+                    self.jobs.remove(uuid);
+                }
             }
         }
     }
 
-    pub fn got_groups(&mut self, groups: GroupTable) {
+    /// Group-table rows answering generation `generation`; stale generations are dropped.
+    pub(crate) fn got_groups_gen(&mut self, generation: u64, groups: GroupTable) {
+        if generation != self.cycle {
+            return;
+        }
         self.groups_sent = false;
         self.pending_groups = Some(groups);
         self.commit_groups();
     }
 
-    /// `SELECT name FROM luckperms_groups`: the loaded groups.
-    pub fn got_group_names(&mut self, names: Vec<String>) {
+    #[cfg(test)]
+    pub fn got_groups(&mut self, groups: GroupTable) {
+        let generation = self.cycle;
+        self.got_groups_gen(generation, groups);
+    }
+
+    /// `SELECT name FROM luckperms_groups` answering generation `generation`; stale dropped.
+    pub(crate) fn got_group_names_gen(&mut self, generation: u64, names: Vec<String>) {
+        if generation != self.cycle {
+            return;
+        }
         self.names_sent = false;
         self.pending_names = Some(names);
         self.commit_groups();
+    }
+
+    #[cfg(test)]
+    pub fn got_group_names(&mut self, names: Vec<String>) {
+        let generation = self.cycle;
+        self.got_group_names_gen(generation, names);
     }
 
     /// Swap a new group table in once both halves of one refresh cycle are here, so a table never mixes the rows of
@@ -345,16 +458,34 @@ impl Loader {
         std::mem::take(&mut self.notes)
     }
 
-    pub fn got_player(&mut self, uuid: &str, primary: Option<String>) {
+    /// Player-row answer for job generation `generation`; stale generations are dropped.
+    pub(crate) fn got_player_gen(&mut self, uuid: &str, generation: u64, primary: Option<String>) {
         if let Some(job) = self.jobs.get_mut(uuid) {
-            job.player = Part::Done(primary);
+            if job.generation == generation {
+                job.player = Part::Done(primary);
+            }
         }
     }
 
-    pub fn got_user(&mut self, uuid: &str, rows: Vec<PermNode>) {
+    #[cfg(test)]
+    pub fn got_player(&mut self, uuid: &str, primary: Option<String>) {
+        let generation = self.job_gen(uuid).unwrap_or(0);
+        self.got_player_gen(uuid, generation, primary);
+    }
+
+    /// User-row answer for job generation `generation`; stale generations are dropped.
+    pub(crate) fn got_user_gen(&mut self, uuid: &str, generation: u64, rows: Vec<PermNode>) {
         if let Some(job) = self.jobs.get_mut(uuid) {
-            job.user = Part::Done(rows);
+            if job.generation == generation {
+                job.user = Part::Done(rows);
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub fn got_user(&mut self, uuid: &str, rows: Vec<PermNode>) {
+        let generation = self.job_gen(uuid).unwrap_or(0);
+        self.got_user_gen(uuid, generation, rows);
     }
 
     /// The player's current `(world, dimension-type, gamemode)` for every online player, replacing the
@@ -564,6 +695,55 @@ impl Loader {
         }
     }
 
+    /// Loaded group names, sorted (`/lp` inspection and management).
+    pub fn group_names(&self) -> Vec<String> {
+        match &self.groups {
+            Some(table) => {
+                let mut names: Vec<String> = table.keys().cloned().collect();
+                names.sort();
+                names
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// A clone of the loaded group table (admin tree rendering; command-frequency only).
+    pub fn groups_table(&self) -> Option<GroupTable> {
+        self.groups.clone()
+    }
+
+    /// The loaded rows of one group (admin inspection), if the group table is loaded.
+    pub fn group_rows(&self, group: &str) -> Option<&[PermNode]> {
+        self.groups.as_ref()?.get(&normalize_group(group)).map(Vec::as_slice)
+    }
+
+    /// Whether a group is loaded (`default` always is).
+    pub fn group_exists(&self, group: &str) -> bool {
+        let name = normalize_group(group);
+        name == "default" || self.groups.as_ref().is_some_and(|t| t.contains_key(&name))
+    }
+
+    /// The cached user rows of `uuid` (online cache, else the offline LRU), for inspection.
+    pub fn user_rows(&self, uuid: &str) -> Option<&[PermNode]> {
+        if let Some(cached) = self.cache.get(uuid) {
+            return Some(&cached.user);
+        }
+        self.offline_cache.get(uuid).map(|e| e.cached.user.as_slice())
+    }
+
+    /// The last published resolution of `uuid` (online, else the retained offline one).
+    pub fn resolved_for(&self, uuid: &str) -> Option<&Resolved> {
+        if let Some(resolved) = self.published.get(uuid) {
+            return Some(resolved);
+        }
+        self.offline_cache.get(uuid).and_then(|e| e.last_resolved.as_ref())
+    }
+
+    /// The context `uuid` currently resolves in (admin inspection).
+    pub fn context_for(&self, uuid: &str) -> Context {
+        self.context_of(uuid)
+    }
+
     /// Whether work is still owed or in flight (the poll keeps running while true). A job
     /// that waits only for the group table counts as idle, since no query is pending.
     pub fn busy(&self) -> bool {
@@ -753,7 +933,7 @@ mod tests {
         let mut loader = Loader::new("meetups");
         loader.request(ALICE);
         let owed = loader.owed();
-        assert_eq!(owed, vec![Work::Groups, Work::GroupNames, Work::Player(ALICE.into()), Work::User(ALICE.into())]);
+        assert_eq!(owed, vec![Work::Groups(0), Work::GroupNames(0), Work::Player(ALICE.into(), 1), Work::User(ALICE.into(), 1)]);
         assert!(loader.owed().is_empty(), "nothing is owed twice");
 
         loader.got_player(ALICE, Some("mod".into()));
@@ -769,6 +949,44 @@ mod tests {
         assert_eq!(publish[0].resolved.weight, 5);
         assert_eq!(publish[0].resolved.get("meetups.staff"), Some(true));
         assert!(!loader.busy());
+    }
+
+    #[test]
+    fn stale_generation_answers_are_dropped_never_published() {
+        let mut loader = Loader::new("meetups");
+        loader.request(ALICE);
+        let _ = loader.owed();
+        let old_cycle = loader.cycle_gen();
+        let old_job = loader.job_gen(ALICE).unwrap();
+        // A refresh (periodic / post-write) supersedes everything in flight.
+        loader.refresh(&[ALICE.to_string()]);
+        loader.owed();
+        loader.got_groups_gen(old_cycle, parse_groups(&[group("mod", "stale.perm", 1)]));
+        loader.got_group_names_gen(old_cycle, vec!["mod".into()]);
+        loader.got_player_gen(ALICE, old_job, Some("mod".into()));
+        loader.got_user_gen(ALICE, old_job, parse_user(&[user("stale.perm", 1), user("group.mod", 1)]));
+        assert!(loader.finish(0).is_empty(), "stale answers must not publish");
+        assert!(loader.groups.is_none(), "stale group halves must not commit");
+        assert!(loader.busy(), "the fresh cycle is still owed its answers");
+
+        let generation = loader.job_gen(ALICE).unwrap();
+        loader.got_groups_gen(loader.cycle_gen(), parse_groups(&[group("mod", "fresh.perm", 1)]));
+        loader.got_group_names_gen(loader.cycle_gen(), vec!["mod".into()]);
+        loader.got_player_gen(ALICE, generation, Some("mod".into()));
+        loader.got_user_gen(ALICE, generation, parse_user(&[user("fresh.perm", 1), user("group.mod", 1)]));
+        let publish = loader.finish(0);
+        assert_eq!(publish.len(), 1);
+        assert_eq!(publish[0].resolved.get("fresh.perm"), Some(true));
+        assert_eq!(publish[0].resolved.get("stale.perm"), None);
+
+        // request_fresh after a write: a late pre-write answer cannot overwrite.
+        loader.request(ALICE);
+        loader.owed();
+        let pre_write = loader.job_gen(ALICE).unwrap();
+        loader.got_player_gen(ALICE, pre_write, Some("mod".into()));
+        loader.request_fresh(ALICE);
+        loader.got_user_gen(ALICE, pre_write, parse_user(&[user("stale.perm", 1)]));
+        assert!(loader.finish(0).is_empty(), "pre-write user rows are dropped, fresh job still owed");
     }
 
     #[test]
@@ -809,7 +1027,7 @@ mod tests {
         }
         assert_eq!(loader.owed(), owed, "requeued work is handed out again");
 
-        loader.failed(&Work::Player(ALICE.into()));
+        loader.failed(&Work::Player(ALICE.into(), loader.job_gen(ALICE).unwrap_or(0)));
         assert!(!loader.busy() || loader.owed().is_empty());
         loader.got_groups(GroupTable::new());
         loader.got_group_names(Vec::new());
@@ -891,7 +1109,7 @@ mod tests {
         loader.request(ALICE);
         loader.owed();
         loader.got_groups(parse_groups(&[group("vip", "from.vip", 1)]));
-        loader.failed(&Work::GroupNames);
+        loader.failed(&Work::GroupNames(loader.cycle_gen()));
         let resolved = alice_publish(&mut loader).expect("resolved without the group list");
         assert_eq!(resolved.get("from.vip"), Some(true));
         assert_eq!(loader.take_notes().len(), 1, "one error note");
@@ -904,7 +1122,7 @@ mod tests {
         let mut loader = Loader::new("meetups");
         loader.request(ALICE);
         loader.owed();
-        loader.failed(&Work::GroupNames);
+        loader.failed(&Work::GroupNames(loader.cycle_gen()));
         assert!(loader.groups.is_none(), "nothing to build from yet");
         let rows = || parse_groups(&[group("ghost", "weight.50", 1), group("vip", "weight.5", 1), group("vip", "from.vip", 1)]);
         loader.got_groups(rows());
@@ -951,7 +1169,7 @@ mod tests {
         loader.refresh(&[]);
         loader.owed();
         loader.got_groups(parse_groups(&[group("vip", "a.b", 1), group("other", "e.f", 1)]));
-        loader.failed(&Work::GroupNames);
+        loader.failed(&Work::GroupNames(loader.cycle_gen()));
         assert_eq!(keys(&loader), ["default", "newg", "vip"], "no fresh rows mixed with stale names");
         assert!(loader.take_notes().is_empty(), "filtering was on, so there is nothing to warn about");
     }
@@ -971,14 +1189,14 @@ mod tests {
         loader.request(ALICE);
         loader.owed();
         loader.got_groups(parse_groups(&[group("a1", "x.y", 1)]));
-        loader.failed(&Work::GroupNames);
+        loader.failed(&Work::GroupNames(loader.cycle_gen()));
         assert_eq!(table_keys(&loader).unwrap(), ["a1", "default"]);
         assert_eq!(loader.take_notes().len(), 1);
 
         loader.refresh(&[]);
         loader.owed();
         loader.got_groups(parse_groups(&[group("b1", "x.y", 1)]));
-        loader.failed(&Work::GroupNames);
+        loader.failed(&Work::GroupNames(loader.cycle_gen()));
         assert_eq!(table_keys(&loader).unwrap(), ["b1", "default"], "cycle 2's rows, not cycle 1's");
         assert!(loader.take_notes().is_empty(), "one warning, not one per cycle");
     }
@@ -1007,7 +1225,7 @@ mod tests {
         let mut loader = Loader::new("meetups");
         loader.request(ALICE);
         loader.owed();
-        loader.failed(&Work::GroupNames);
+        loader.failed(&Work::GroupNames(loader.cycle_gen()));
         loader.refresh(&[]);
         loader.got_groups(rows());
         assert!(loader.groups.is_none(), "a stale failure flag forced the fallback");
@@ -1021,14 +1239,14 @@ mod tests {
         let mut loader = Loader::new("meetups");
         loader.request(ALICE);
         loader.owed();
-        loader.failed(&Work::GroupNames);
+        loader.failed(&Work::GroupNames(loader.cycle_gen()));
         assert!(loader.groups.is_none(), "no rows yet");
         loader.got_groups(parse_groups(&[group("a1", "x.y", 1)]));
         assert_eq!(table_keys(&loader).unwrap(), ["a1", "default"]);
 
         loader.refresh(&[]);
         loader.owed();
-        loader.failed(&Work::GroupNames);
+        loader.failed(&Work::GroupNames(loader.cycle_gen()));
         loader.got_groups(parse_groups(&[group("b1", "x.y", 1)]));
         assert_eq!(table_keys(&loader).unwrap(), ["b1", "default"]);
     }
@@ -1270,5 +1488,99 @@ mod tests {
         assert!(loader.eager_publish_cached(ALICE, 253).is_none(), "oldest LRU entry evicted");
         assert!(loader.eager_publish_cached(bob, 253).is_some(), "recent entry retained");
         assert!(loader.eager_publish_cached(carol, 253).is_some(), "newest entry retained");
+    }
+
+    #[test]
+    fn offline_write_evicts_lru_without_poisoning_online_cache_or_published() {
+        let bob = "223e4567-e89b-12d3-a456-426614174000";
+        let mut loader = Loader::new("lobby");
+
+        // Load groups and bring ALICE online, then disconnect her so she sits in offline_cache.
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(parse_groups(&[group("vip", "app.vip", 1)]));
+        loader.got_group_names(vec!["vip".into()]);
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, parse_user(&[user("app.base", 1)]));
+        assert_eq!(loader.finish(10).len(), 1);
+        loader.forget(ALICE);
+        assert_eq!(loader.offline_cache_len(), 1);
+
+        // Offline write on previously seen ALICE: must evict offline_cache and queue NO query.
+        loader.refresh_user(ALICE, false);
+        assert_eq!(loader.offline_cache_len(), 0);
+        assert!(loader.owed().is_empty(), "offline write must not queue a DB fetch");
+        assert!(loader.resolved_for(ALICE).is_none());
+        assert!(loader.user_rows(ALICE).is_none());
+
+        // Offline write on never-seen BOB: must not pollute published/cache or queue a query.
+        loader.refresh_user(BOB_UUID, false);
+        assert!(loader.owed().is_empty());
+        assert!(loader.resolved_for(BOB_UUID).is_none());
+        assert!(loader.user_rows(BOB_UUID).is_none());
+
+        // When ALICE later rejoins, there is no stale tick-0 snapshot, and the DB load publishes
+        // her newly written permission.
+        assert!(loader.eager_publish_cached(ALICE, 20).is_none());
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_player(ALICE, Some("vip".into()));
+        loader.got_user(ALICE, parse_user(&[user("group.vip", 1), user("app.new", 1)]));
+        let published = loader.finish(20);
+        assert_eq!(published.len(), 1, "rejoining player must publish updated permissions");
+        assert_eq!(published[0].uuid, ALICE);
+        assert_eq!(published[0].resolved.get("app.vip"), Some(true));
+        assert_eq!(published[0].resolved.get("app.new"), Some(true));
+
+        // When never-seen BOB later joins, his updated permissions publish cleanly.
+        loader.request(bob);
+        loader.owed();
+        loader.got_player(bob, Some("vip".into()));
+        loader.got_user(bob, parse_user(&[user("group.vip", 1)]));
+        let bob_pub = loader.finish(21);
+        assert_eq!(bob_pub.len(), 1);
+        assert_eq!(bob_pub[0].resolved.get("app.vip"), Some(true));
+    }
+
+    const BOB_UUID: &str = "223e4567-e89b-12d3-a456-426614174000";
+
+    #[test]
+    fn refused_publish_clears_published_and_offline_cache_state() {
+        let mut loader = Loader::new("lobby");
+        loader.set_player_context(ALICE, "world".into(), "normal".into(), "survival".into());
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_groups(GroupTable::new());
+        loader.got_group_names(Vec::new());
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, parse_user(&[user("app.play", 1)]));
+        let first = loader.finish(10);
+        assert_eq!(first.len(), 1);
+
+        // Host refused the snapshot because ALICE disconnected before finish() landed.
+        loader.publish_refused(ALICE, false);
+        assert!(loader.resolved_for(ALICE).is_none(), "published must be cleared on refusal");
+        assert!(loader.user_rows(ALICE).is_none(), "offline player must be dropped from active cache");
+        assert_eq!(loader.offline_cache_len(), 0, "refused snapshot must not enter offline LRU");
+
+        // When ALICE later joins with the exact same rows, finish() MUST publish again.
+        loader.request(ALICE);
+        loader.owed();
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, parse_user(&[user("app.play", 1)]));
+        let second = loader.finish(11);
+        assert_eq!(second.len(), 1, "rejoin after refused publish must not be suppressed");
+        assert_eq!(second[0].resolved.get("app.play"), Some(true));
+
+        // Online refusal (e.g. bounds exceeded): clears `published` while keeping active cache
+        // so the next refresh retries publishing even if rows are unchanged.
+        loader.publish_refused(ALICE, true);
+        assert!(loader.resolved_for(ALICE).is_none());
+        assert!(loader.user_rows(ALICE).is_some());
+        loader.request_fresh(ALICE);
+        loader.owed();
+        loader.got_player(ALICE, None);
+        loader.got_user(ALICE, parse_user(&[user("app.play", 1)]));
+        assert_eq!(loader.finish(12).len(), 1, "retry after online refusal must publish");
     }
 }

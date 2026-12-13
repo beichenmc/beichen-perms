@@ -14,11 +14,15 @@
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+mod admin;
 mod load;
 mod resolve;
 
 #[cfg(target_arch = "wasm32")]
 mod bindings;
+
+#[cfg(target_arch = "wasm32")]
+mod db_write_bindings;
 
 #[cfg(target_arch = "wasm32")]
 mod glue;

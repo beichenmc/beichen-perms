@@ -90,8 +90,18 @@ impl ContextSet {
         ContextSet { pairs, invalid, rank }
     }
 
+    /// The parsed `(key, value)` pairs, sorted; empty for a global node.
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+
+    /// Whether the contexts column was malformed (the set never holds).
+    pub fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
     /// At least one value per key matches the player's context; a key the host cannot supply does not hold.
-    fn holds(&self, ctx: &Context) -> bool {
+    pub fn holds(&self, ctx: &Context) -> bool {
         if self.invalid {
             return false;
         }
@@ -173,8 +183,26 @@ impl PermNode {
     }
 
     /// Whether the node has not expired (`0` never expires).
-    fn live(&self, now: i64) -> bool {
+    pub fn live(&self, now: i64) -> bool {
         self.expiry == 0 || self.expiry > now
+    }
+
+    /// The canonical node key (group names normalized, meta escaped), as resolved into snapshots.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The inheritance target when this node is a `group.<name>` node.
+    pub fn group_target(&self) -> Option<&str> {
+        match &self.kind {
+            NodeKind::Group(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Whether this node's context set holds in `ctx`.
+    pub fn holds_in(&self, ctx: &Context) -> bool {
+        self.set.holds(ctx)
     }
 }
 
@@ -281,6 +309,20 @@ fn holder_nodes<'a>(rows: impl Iterator<Item = &'a PermNode>, ctx: &Context, now
     nodes.retain(|n| n.live(now) && n.set.holds(ctx));
     nodes.sort_by(|a, b| a.set.cmp_descending(&b.set).then_with(|| cmp_nodes(a, b)));
     nodes
+}
+
+/// Effective own nodes of one group (without inheritance) in `ctx` at `now`:
+/// applies the same latest-row deduplication, expiry check, context filter, and
+/// specificity/precedence ordering as [`resolve_with`].
+pub fn resolve_group_own_nodes(rows: &[PermNode], ctx: &Context, now: i64) -> Vec<(String, bool)> {
+    let ordered = holder_nodes(rows.iter(), ctx, now);
+    let mut map: HashMap<&str, bool> = HashMap::new();
+    for node in ordered {
+        map.entry(node.lkey.as_str()).or_insert(node.value);
+    }
+    let mut out: Vec<(String, bool)> = map.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    out.sort();
+    out
 }
 
 /// How a user's primary group is calculated (`primary-group-calculation`).
@@ -439,7 +481,6 @@ pub fn resolve_with(
 
 impl Resolved {
     /// The stored verdict of one exact lowercase node (no wildcard walk).
-    #[cfg(test)]
     pub fn get(&self, node: &str) -> Option<bool> {
         self.nodes
             .binary_search_by(|(key, _)| key.as_str().cmp(node))
@@ -1287,5 +1328,34 @@ mod tests {
         let g = groups(&[("vip", vec![n("perk", true)])]);
         let cancelled = resolve(&[n("group. vip ", true), n("group.vip", false)], &g, "default", "meetups", 0);
         assert_eq!(cancelled.get("perk"), None);
+    }
+
+    #[test]
+    fn resolve_group_own_nodes_filters_contexts_and_deduplicates_latest_row() {
+        let rows = vec![
+            // Duplicate rows: later row (false) must win over earlier row (true).
+            n("app.fly", true),
+            n("app.fly", false),
+            // Scoped to another server: must not apply in "lobby".
+            n_at("app.other", true, "survival", "global", 0, "{}"),
+            // Scoped to a specific world: must not apply in bare server context.
+            n_at("app.nether", true, "global", "world_nether", 0, "{}"),
+            // Global grant overridden by more specific server=lobby deny (regardless of row order).
+            n_at("app.build", false, "lobby", "global", 0, "{}"),
+            n_at("app.build", true, "global", "global", 0, "{}"),
+            // Expired node: must be excluded.
+            n_at("app.expired", true, "global", "global", 50, "{}"),
+            // Live temporary node: must be included.
+            n_at("app.temp", true, "global", "global", 200, "{}"),
+        ];
+        let ctx = Context::from("lobby");
+        let nodes = resolve_group_own_nodes(&rows, &ctx, 100);
+        let lookup = |k: &str| nodes.iter().find(|(key, _)| key == k).map(|(_, v)| *v);
+        assert_eq!(lookup("app.fly"), Some(false), "latest duplicate row must win");
+        assert_eq!(lookup("app.other"), None, "other-server row must be filtered out");
+        assert_eq!(lookup("app.nether"), None, "world-scoped row must be filtered out in bare server context");
+        assert_eq!(lookup("app.build"), Some(false), "more specific server context must override global");
+        assert_eq!(lookup("app.expired"), None, "expired row must be excluded");
+        assert_eq!(lookup("app.temp"), Some(true), "live temp row must apply");
     }
 }
