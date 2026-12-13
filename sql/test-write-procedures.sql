@@ -349,7 +349,53 @@ SET @rev = @rev + 1;
 CALL tp_assert((SELECT COUNT(*) FROM luckperms_players WHERE REPLACE(uuid, '-', '') = @ivy_plain) = 1, 'S26 una sola fila de jugador');
 CALL tp_assert((SELECT username FROM luckperms_players WHERE uuid = @ivy_plain) = 'IvyPlain', 'S26 username undashed preservado');
 CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @ivy_plain) = 'donor', 'S26 primary reparado en la fila undashed');
-CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S19-26 revision coherente (una por escritura efectiva)');
+
+-- S27: primary-group repair follows settle_primary resolver order:
+-- temporary parents beat permanent parents, and sooner expiry beats later expiry
+-- (both on unset and on deny replacement).
+SET @jules = 'a45e4567-e89b-12d3-a456-426614174008';
+INSERT INTO luckperms_players (uuid, username, primary_group) VALUES (@jules, 'Jules', 'vip');
+INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
+VALUES (@jules, 'group.vip', 1, 'global', 'global', 0, '{}'),
+       (@jules, 'group.donor', 1, 'global', 'global', 0, '{}'),
+       (@jules, 'group.staff', 1, 'global', 'global', 2000000000, '{}');
+CALL beichen_perms_unset_user_permission(@jules, 'group.vip', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @jules) = 'staff', 'S27 primary reparado a padre temporal staff sobre permanente donor');
+-- Add two temporary parents (later 'default' sorts earlier by name than sooner 'vip'),
+-- then deny staff: sooner expiry ('vip') must win over later temp ('default') and permanent ('donor').
+CALL beichen_perms_set_user_permission(@jules, 'group.default', 1, 'global', 'global', 2100000000, '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_user_permission(@jules, 'group.vip', 1, 'global', 'global', 1900000000, '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_user_permission(@jules, 'group.staff', 0, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @jules) = 'vip', 'S27 deny repara primary al temporal mas proximo vip antes que default y donor');
+
+-- S28: deny group.<target> takes target group lock, requires target to exist,
+-- and still blocks delete_group until unset; two-group canonical locks work
+-- in both directions and for self-reference.
+CALL beichen_perms_create_group('denyg');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_user_permission(@hugo, 'group.denyg', 0, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL tp_expect_fail_delete_group('denyg', 'S28 borrar grupo con deny de usuario debe fallar');
+CALL beichen_perms_unset_user_permission(@hugo, 'group.denyg', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_group_permission('parentg', 'group.denyg', 0, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_group_permission('denyg', 'group.parentg', 1, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_group_permission('denyg', 'group.denyg', 0, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL tp_expect_fail_delete_group('denyg', 'S28 borrar grupo con deny de otro grupo debe fallar');
+CALL beichen_perms_unset_group_permission('parentg', 'group.denyg', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_delete_group('denyg');
+SET @rev = @rev + 1;
+CALL tp_expect_fail_user_perm(@hugo, 'group.denyg', 0, 'S28 deny de usuario a grupo borrado debe fallar');
+CALL tp_expect_fail_group_perm('parentg', 'group.denyg', 0, 'S28 deny de grupo a destino borrado debe fallar');
+CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S19-28 revision coherente (una por escritura efectiva)');
 
 SELECT 'TODO OK: semantica de procedimientos verificada' AS resultado;
 SELECT revision FROM beichen_permission_revision WHERE id = 1;

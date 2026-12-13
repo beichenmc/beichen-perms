@@ -1108,6 +1108,29 @@ mod tests {
         assert_eq!((r.get("from.vip"), r.get("from.default")), (None, None));
     }
 
+    /// Repairing a stale stored primary follows `cmp_nodes`: temporary parents before permanent,
+    /// sooner expiry first, then group key ascending (matching SQL primary-group repair).
+    #[test]
+    fn settle_primary_repair_prefers_temporary_and_sooner_expiry_over_permanent() {
+        let g = groups(&[
+            ("donor", vec![]),
+            ("staff", vec![]),
+            ("vip", vec![]),
+        ]);
+        let ctx = in_world("world", "normal", "survival");
+        let rows = vec![n("group.donor", true), temp("group.staff", true, 2_000)];
+        let repaired = resolve_with(&rows, &g, Some("vip"), PrimaryCalc::Stored, &ctx, 100);
+        assert_eq!(repaired.primary_group, "staff", "temporary parent beats permanent donor");
+
+        let rows_two_temp = vec![
+            n("group.donor", true),
+            temp("group.staff", true, 2_000),
+            temp("group.vip", true, 1_500),
+        ];
+        let repaired_sooner = resolve_with(&rows_two_temp, &g, Some("removed"), PrimaryCalc::Stored, &ctx, 100);
+        assert_eq!(repaired_sooner.primary_group, "vip", "sooner expiry wins among temporary parents");
+    }
+
     /// No `luckperms_players` row is a null stored value, which matches no group (the user is repaired to the first
     /// global group, `stored` calculation); a row naming `default` is a stored `default`.
     #[test]

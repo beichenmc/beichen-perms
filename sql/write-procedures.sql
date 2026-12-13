@@ -55,11 +55,11 @@ INSERT IGNORE INTO beichen_permission_revision (id, revision) VALUES (1, 0);
 
 -- ---------------------------------------------------------------------------
 -- user permission set: replace grant/deny for (uuid, permission, server, world, contexts)
--- A true group.<target> node (parent add) also takes the target group's lock
+-- Any group.<target> node (grant or deny) also takes the target group's lock
 -- (user lock, then group lock -- the set_user_parent order) and requires the
 -- target group to exist inside the transaction, so a concurrent
 -- beichen_perms_delete_group cannot remove the group between the check and
--- the INSERT and leave a dangling inheritance node behind. Replacing a true
+-- the INSERT and leave a dangling group.<target> row behind. Replacing a true
 -- group.<name> membership with a deny repairs a stale stored primary_group
 -- in the same transaction (see unset below).
 -- ---------------------------------------------------------------------------
@@ -78,11 +78,13 @@ SQL SECURITY INVOKER
 BEGIN
     DECLARE v_plain VARCHAR(32) DEFAULT '';
     DECLARE v_dashed VARCHAR(36) DEFAULT '';
+    DECLARE v_want_u VARCHAR(64) DEFAULT '';
+    DECLARE v_want_g VARCHAR(64) DEFAULT '';
     DECLARE v_lock VARCHAR(64) DEFAULT '';
     DECLARE v_lock_g VARCHAR(64) DEFAULT '';
-    DECLARE v_group VARCHAR(128) DEFAULT '';
-    DECLARE v_removed VARCHAR(128) DEFAULT '';
-    DECLARE v_new_primary VARCHAR(128) DEFAULT '';
+    DECLARE v_group VARCHAR(512) DEFAULT '';
+    DECLARE v_removed VARCHAR(512) DEFAULT '';
+    DECLARE v_new_primary VARCHAR(512) DEFAULT '';
     DECLARE v_rel INT DEFAULT 0;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
@@ -99,17 +101,20 @@ BEGIN
     SET v_dashed = CONCAT(SUBSTRING(v_plain, 1, 8), '-', SUBSTRING(v_plain, 9, 4), '-',
                           SUBSTRING(v_plain, 13, 4), '-', SUBSTRING(v_plain, 17, 4), '-',
                           SUBSTRING(v_plain, 21, 12));
-    SET v_lock = CONCAT('becp_u_', LEFT(MD5(v_plain), 32));
-    IF COALESCE(GET_LOCK(v_lock, 5), 0) <> 1 THEN
+    SET v_want_u = CONCAT('becp_u_', LEFT(MD5(v_plain), 32));
+    IF COALESCE(GET_LOCK(v_want_u, 5), 0) <> 1 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
     END IF;
-    IF p_value <> 0 AND LEFT(LOWER(p_permission), 6) = 'group.'
-       AND SUBSTRING(p_permission, 7) <> '' THEN
+    SET v_lock = v_want_u;
+    IF LEFT(LOWER(p_permission), 6) = 'group.' THEN
         SET v_group = LOWER(TRIM(SUBSTRING(p_permission, 7)));
-        SET v_lock_g = CONCAT('becp_g_', LEFT(MD5(v_group), 32));
-        IF COALESCE(GET_LOCK(v_lock_g, 5), 0) <> 1 THEN
+    END IF;
+    IF v_group <> '' THEN
+        SET v_want_g = CONCAT('becp_g_', LEFT(MD5(v_group), 32));
+        IF COALESCE(GET_LOCK(v_want_g, 5), 0) <> 1 THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
         END IF;
+        SET v_lock_g = v_want_g;
     END IF;
 
     START TRANSACTION;
@@ -123,20 +128,19 @@ BEGIN
        AND server = p_server AND world = p_world AND contexts = p_contexts;
     INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
     VALUES (v_dashed, p_permission, p_value, p_server, p_world, p_expiry, p_contexts);
-    IF p_value = 0 AND LEFT(LOWER(p_permission), 6) = 'group.'
-       AND SUBSTRING(p_permission, 7) <> '' THEN
-        SET v_removed = LOWER(TRIM(SUBSTRING(p_permission, 7)));
+    IF p_value = 0 AND v_group <> '' THEN
+        SET v_removed = v_group;
         SET v_new_primary = COALESCE((
             SELECT LOWER(TRIM(SUBSTRING(permission, 7)))
               FROM luckperms_user_permissions
              WHERE uuid IN (v_plain, v_dashed)
                AND value <> 0
                AND LEFT(LOWER(permission), 6) = 'group.'
-               AND SUBSTRING(permission, 7) <> ''
+               AND TRIM(SUBSTRING(permission, 7)) <> ''
                AND (server = '' OR LOWER(server) = 'global')
                AND (world = '' OR LOWER(world) = 'global')
                AND TRIM(contexts) IN ('', '{}', 'null')
-             ORDER BY (expiry <> 0) ASC, expiry ASC, LOWER(permission) ASC
+             ORDER BY (expiry <> 0) DESC, expiry ASC, LOWER(permission) ASC
              LIMIT 1), 'default');
         UPDATE luckperms_players
            SET primary_group = v_new_primary
@@ -166,7 +170,7 @@ DELIMITER ;
 -- same transaction: if the deleted node was the global membership behind
 -- primary_group, the stored value is stale the moment the row is gone, so
 -- it becomes the first remaining global true parent (resolver order:
--- permanent first, then expiry, then name -- the order settle_primary
+-- temporary first, sooner expiry first, then name -- the order settle_primary
 -- repairs to in memory) or 'default' when none remains. A scoped removal
 -- that leaves a global membership for the same group does not move it.
 -- ---------------------------------------------------------------------------
@@ -184,8 +188,8 @@ BEGIN
     DECLARE v_plain VARCHAR(32) DEFAULT '';
     DECLARE v_dashed VARCHAR(36) DEFAULT '';
     DECLARE v_lock VARCHAR(64) DEFAULT '';
-    DECLARE v_removed VARCHAR(128) DEFAULT '';
-    DECLARE v_new_primary VARCHAR(128) DEFAULT '';
+    DECLARE v_removed VARCHAR(512) DEFAULT '';
+    DECLARE v_new_primary VARCHAR(512) DEFAULT '';
     DECLARE v_rel INT DEFAULT 0;
     DECLARE v_n INT DEFAULT 0;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
@@ -215,7 +219,7 @@ BEGIN
     SET v_n = ROW_COUNT();
     IF v_n > 0 THEN
         IF LEFT(LOWER(p_permission), 6) = 'group.'
-           AND SUBSTRING(p_permission, 7) <> '' THEN
+           AND TRIM(SUBSTRING(p_permission, 7)) <> '' THEN
             SET v_removed = LOWER(TRIM(SUBSTRING(p_permission, 7)));
             SET v_new_primary = COALESCE((
                 SELECT LOWER(TRIM(SUBSTRING(permission, 7)))
@@ -223,11 +227,11 @@ BEGIN
                  WHERE uuid IN (v_plain, v_dashed)
                    AND value <> 0
                    AND LEFT(LOWER(permission), 6) = 'group.'
-                   AND SUBSTRING(permission, 7) <> ''
+                   AND TRIM(SUBSTRING(permission, 7)) <> ''
                    AND (server = '' OR LOWER(server) = 'global')
                    AND (world = '' OR LOWER(world) = 'global')
                    AND TRIM(contexts) IN ('', '{}', 'null')
-                 ORDER BY (expiry <> 0) ASC, expiry ASC, LOWER(permission) ASC
+                 ORDER BY (expiry <> 0) DESC, expiry ASC, LOWER(permission) ASC
                  LIMIT 1), 'default');
             UPDATE luckperms_players
                SET primary_group = v_new_primary
@@ -253,10 +257,11 @@ DELIMITER ;
 
 -- ---------------------------------------------------------------------------
 -- group permission set: replace grant/deny for (group, permission, server, world, contexts)
--- A true group.<target> node (group parent add) also takes the target
--- group's lock after the holder group's lock and requires the target to
--- exist inside the transaction, so beichen_perms_delete_group cannot
--- delete the target between the check and the INSERT (dangling node).
+-- Any group.<target> node (grant or deny) also takes the target group's lock
+-- in canonical order (LEAST before GREATEST, skipping duplicate when equal)
+-- and requires the target to exist inside the transaction, so concurrent
+-- A->group.B / B->group.A calls cannot deadlock and beichen_perms_delete_group
+-- cannot delete the target between the check and the INSERT (dangling node).
 -- ---------------------------------------------------------------------------
 DROP PROCEDURE IF EXISTS beichen_perms_set_group_permission;
 DELIMITER //
@@ -271,31 +276,45 @@ CREATE PROCEDURE beichen_perms_set_group_permission(
 )
 SQL SECURITY INVOKER
 BEGIN
-    DECLARE v_lock VARCHAR(64) DEFAULT '';
-    DECLARE v_lock_t VARCHAR(64) DEFAULT '';
-    DECLARE v_target VARCHAR(128) DEFAULT '';
+    DECLARE v_lock_a VARCHAR(64) DEFAULT '';
+    DECLARE v_lock_b VARCHAR(64) DEFAULT '';
+    DECLARE v_want_1 VARCHAR(64) DEFAULT '';
+    DECLARE v_want_2 VARCHAR(64) DEFAULT '';
+    DECLARE v_lock_1 VARCHAR(64) DEFAULT '';
+    DECLARE v_lock_2 VARCHAR(64) DEFAULT '';
+    DECLARE v_target VARCHAR(512) DEFAULT '';
     DECLARE v_rel INT DEFAULT 0;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
-        IF v_lock_t <> '' THEN SET v_rel = RELEASE_LOCK(v_lock_t); END IF;
-        IF v_lock <> '' THEN SET v_rel = RELEASE_LOCK(v_lock); END IF;
+        IF v_lock_2 <> '' THEN SET v_rel = RELEASE_LOCK(v_lock_2); END IF;
+        IF v_lock_1 <> '' THEN SET v_rel = RELEASE_LOCK(v_lock_1); END IF;
         RESIGNAL;
     END;
 
-    SET v_lock = CONCAT('becp_g_', LEFT(MD5(LOWER(p_group)), 32));
-    IF COALESCE(GET_LOCK(v_lock, 5), 0) <> 1 THEN
+    SET v_lock_a = CONCAT('becp_g_', LEFT(MD5(LOWER(p_group)), 32));
+    IF LEFT(LOWER(p_permission), 6) = 'group.' THEN
+        SET v_target = LOWER(TRIM(SUBSTRING(p_permission, 7)));
+    END IF;
+    IF v_target <> '' THEN
+        SET v_lock_b = CONCAT('becp_g_', LEFT(MD5(v_target), 32));
+    END IF;
+    IF v_lock_b <> '' AND v_lock_b <> v_lock_a THEN
+        SET v_want_1 = LEAST(v_lock_a, v_lock_b);
+        SET v_want_2 = GREATEST(v_lock_a, v_lock_b);
+    ELSE
+        SET v_want_1 = v_lock_a;
+    END IF;
+
+    IF COALESCE(GET_LOCK(v_want_1, 5), 0) <> 1 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
     END IF;
-    IF p_value <> 0 AND LEFT(LOWER(p_permission), 6) = 'group.'
-       AND SUBSTRING(p_permission, 7) <> '' THEN
-        SET v_target = LOWER(TRIM(SUBSTRING(p_permission, 7)));
-        IF v_target <> LOWER(p_group) THEN
-            SET v_lock_t = CONCAT('becp_g_', LEFT(MD5(v_target), 32));
-            IF COALESCE(GET_LOCK(v_lock_t, 5), 0) <> 1 THEN
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
-            END IF;
+    SET v_lock_1 = v_want_1;
+    IF v_want_2 <> '' THEN
+        IF COALESCE(GET_LOCK(v_want_2, 5), 0) <> 1 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
         END IF;
+        SET v_lock_2 = v_want_2;
     END IF;
 
     START TRANSACTION;
@@ -316,8 +335,8 @@ BEGIN
     INSERT IGNORE INTO beichen_permission_revision (id, revision) VALUES (1, 0);
     UPDATE beichen_permission_revision SET revision = revision + 1 WHERE id = 1;
     COMMIT;
-    IF v_lock_t <> '' THEN SET v_rel = RELEASE_LOCK(v_lock_t); END IF;
-    SET v_rel = RELEASE_LOCK(v_lock);
+    IF v_lock_2 <> '' THEN SET v_rel = RELEASE_LOCK(v_lock_2); END IF;
+    SET v_rel = RELEASE_LOCK(v_lock_1);
 END//
 DELIMITER ;
 
@@ -435,13 +454,13 @@ BEGIN
     END IF;
     IF EXISTS (SELECT 1 FROM luckperms_user_permissions
                 WHERE LEFT(LOWER(permission), 6) = 'group.'
-                  AND LOWER(SUBSTRING(permission, 7)) = LOWER(p_group)) THEN
+                  AND LOWER(TRIM(SUBSTRING(permission, 7))) = LOWER(p_group)) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: grupo en uso (un usuario lo hereda)';
     END IF;
     IF EXISTS (SELECT 1 FROM luckperms_group_permissions
                 WHERE LOWER(name) <> LOWER(p_group)
                   AND LEFT(LOWER(permission), 6) = 'group.'
-                  AND LOWER(SUBSTRING(permission, 7)) = LOWER(p_group)) THEN
+                  AND LOWER(TRIM(SUBSTRING(permission, 7))) = LOWER(p_group)) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: grupo en uso (otro grupo lo hereda)';
     END IF;
     DELETE FROM luckperms_group_permissions WHERE LOWER(name) = LOWER(p_group);
