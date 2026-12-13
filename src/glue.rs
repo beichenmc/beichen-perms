@@ -534,20 +534,42 @@ fn resolve_lp_holder(is_user: bool, raw: &str, online: &[(String, String)]) -> R
     }
 }
 
-fn user_admin_data(uuid: &str) -> (Vec<crate::resolve::PermNode>, Resolved, Option<crate::resolve::GroupTable>, crate::resolve::Context) {
+/// Cached admin data for `uuid`, or `None` on a cache miss (never loaded,
+/// still loading, or evicted by an offline write). Callers must report the
+/// miss instead of rendering the empty defaults as a real empty result:
+/// offline writes queue no fetch (see `Loader::refresh_user`), so a miss
+/// right after one is expected and says nothing about the stored rows.
+fn user_admin_data_if_loaded(
+    uuid: &str,
+) -> Option<(Vec<crate::resolve::PermNode>, Resolved, Option<crate::resolve::GroupTable>, crate::resolve::Context)> {
     with_state(|s| {
-        (
+        if !s.loader.user_loaded(uuid) {
+            return None;
+        }
+        Some((
             s.loader.user_rows(uuid).map(<[crate::resolve::PermNode]>::to_vec).unwrap_or_default(),
             s.loader.resolved_for(uuid).cloned().unwrap_or_default(),
             s.loader.groups_table(),
             s.loader.context_for(uuid),
-        )
+        ))
     })
+}
+
+fn user_not_loaded_line(display: &str) -> String {
+    format!(
+        "Datos de {display} aún no verificados en este servidor (sin caché: jugador offline, carga en curso o caché invalidada tras una escritura offline); no se muestra un resultado vacío."
+    )
 }
 
 fn check_lines(holder: &Holder, node: &str, now: i64) -> Vec<String> {
     let (verdict, kind, suffix) = match holder {
         Holder::User { uuid, .. } => {
+            if !with_state(|s| s.loader.user_loaded(uuid)) {
+                return vec![format!(
+                    "{node} en {}: sin verificar (datos aún no cargados en este servidor; no se afirma «sin establecer»).",
+                    holder.label()
+                )];
+            }
             let resolved = with_state(|s| s.loader.resolved_for(uuid).cloned().unwrap_or_default());
             let verdict = check_verdict(&resolved.nodes, node);
             let kind = match (verdict, resolved.get(node)) {
@@ -699,9 +721,13 @@ fn handle_lp(sender: &CommandSender, args: &[String]) {
             };
             match holder {
                 Some(Holder::User { uuid, name }) => {
-                    let (rows, resolved, _, ctx) = user_admin_data(uuid);
                     let display = name.as_deref().unwrap_or(uuid);
-                    lines.extend(user_info_lines(display, uuid, &rows, &resolved, &ctx, now));
+                    match user_admin_data_if_loaded(uuid) {
+                        Some((rows, resolved, _, ctx)) => {
+                            lines.extend(user_info_lines(display, uuid, &rows, &resolved, &ctx, now));
+                        }
+                        None => lines.push(user_not_loaded_line(display)),
+                    }
                 }
                 Some(Holder::Group { name }) => {
                     let rows = with_state(|s| s.loader.group_rows(name).map(<[crate::resolve::PermNode]>::to_vec).unwrap_or_default());
@@ -709,8 +735,12 @@ fn handle_lp(sender: &CommandSender, args: &[String]) {
                 }
                 None => match sender_holder() {
                     Some((uuid, name)) => {
-                        let (rows, resolved, _, ctx) = user_admin_data(&uuid);
-                        lines.extend(user_info_lines(&name, &uuid, &rows, &resolved, &ctx, now));
+                        match user_admin_data_if_loaded(&uuid) {
+                            Some((rows, resolved, _, ctx)) => {
+                                lines.extend(user_info_lines(&name, &uuid, &rows, &resolved, &ctx, now));
+                            }
+                            None => lines.push(user_not_loaded_line(&name)),
+                        }
                     }
                     None => lines.push("La consola no tiene resumen propio: usa /lp editor user <jugador> o /lp editor group <grupo>.".into()),
                 },
@@ -743,10 +773,14 @@ fn handle_lp(sender: &CommandSender, args: &[String]) {
                 .or_else(|| online.iter().find(|(_, n)| n.eq_ignore_ascii_case(&sender.name)).cloned());
             match found {
                 Some((uuid, name)) => {
-                    let (rows, resolved, groups, ctx) = user_admin_data(&uuid);
-                    match groups {
-                        Some(groups) => reply_lines(&target, &user_tree_lines(&name, &rows, &groups, &resolved, &ctx, now)),
-                        None => reply_lines(&target, &["La tabla de grupos aún no se ha cargado.".into()]),
+                    match user_admin_data_if_loaded(&uuid) {
+                        Some((rows, resolved, groups, ctx)) => {
+                            match groups {
+                                Some(groups) => reply_lines(&target, &user_tree_lines(&name, &rows, &groups, &resolved, &ctx, now)),
+                                None => reply_lines(&target, &["La tabla de grupos aún no se ha cargado.".into()]),
+                            }
+                        }
+                        None => reply_lines(&target, &[user_not_loaded_line(&name)]),
                     }
                 }
                 None => reply_lines(
@@ -756,16 +790,24 @@ fn handle_lp(sender: &CommandSender, args: &[String]) {
             }
         }
         Action::UserInfo(Holder::User { uuid, name }) => {
-            let (rows, resolved, _, ctx) = user_admin_data(uuid);
             let display = name.as_deref().unwrap_or(uuid);
-            reply_lines(&target, &user_info_lines(display, uuid, &rows, &resolved, &ctx, now));
+            match user_admin_data_if_loaded(uuid) {
+                Some((rows, resolved, _, ctx)) => {
+                    reply_lines(&target, &user_info_lines(display, uuid, &rows, &resolved, &ctx, now));
+                }
+                None => reply_lines(&target, &[user_not_loaded_line(display)]),
+            }
         }
         Action::UserTree(Holder::User { uuid, name }) => {
-            let (rows, resolved, groups, ctx) = user_admin_data(uuid);
             let display = name.as_deref().unwrap_or(uuid);
-            match groups {
-                Some(groups) => reply_lines(&target, &user_tree_lines(display, &rows, &groups, &resolved, &ctx, now)),
-                None => reply_lines(&target, &["La tabla de grupos aún no se ha cargado.".into()]),
+            match user_admin_data_if_loaded(uuid) {
+                Some((rows, resolved, groups, ctx)) => {
+                    match groups {
+                        Some(groups) => reply_lines(&target, &user_tree_lines(display, &rows, &groups, &resolved, &ctx, now)),
+                        None => reply_lines(&target, &["La tabla de grupos aún no se ha cargado.".into()]),
+                    }
+                }
+                None => reply_lines(&target, &[user_not_loaded_line(display)]),
             }
         }
         Action::GroupInfo(Holder::Group { name }) => {

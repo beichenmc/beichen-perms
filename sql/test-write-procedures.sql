@@ -89,6 +89,20 @@ BEGIN
     CALL beichen_perms_set_user_permission(p_uuid, 'app.x', 1, 'global', 'global', 0, '{}');
     CALL tp_assert(v_err = 1, p_msg);
 END//
+CREATE PROCEDURE tp_expect_fail_user_perm(p_uuid VARCHAR(64), p_perm VARCHAR(512), p_value TINYINT, p_msg VARCHAR(512))
+BEGIN
+    DECLARE v_err INT DEFAULT 0;
+    DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET v_err = 1;
+    CALL beichen_perms_set_user_permission(p_uuid, p_perm, p_value, 'global', 'global', 0, '{}');
+    CALL tp_assert(v_err = 1, p_msg);
+END//
+CREATE PROCEDURE tp_expect_fail_group_perm(p_group VARCHAR(128), p_perm VARCHAR(512), p_value TINYINT, p_msg VARCHAR(512))
+BEGIN
+    DECLARE v_err INT DEFAULT 0;
+    DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET v_err = 1;
+    CALL beichen_perms_set_group_permission(p_group, p_perm, p_value, 'global', 'global', 0, '{}');
+    CALL tp_assert(v_err = 1, p_msg);
+END//
 DELIMITER ;
 
 SET @ana = '123e4567-e89b-12d3-a456-426614174000';
@@ -192,6 +206,150 @@ CALL tp_assert((SELECT COUNT(*) FROM luckperms_user_permissions WHERE permission
 SET @rev = @rev + 1;
 CALL tp_expect_fail_set_user('corto', 'S18 uuid invalido debe fallar');
 CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S17-18 revision final coherente');
+
+SELECT '--- 8 offline parent set/remove: undashed username preserved, stale primary repaired, parent-add vs group-delete guard';
+SET @caro = '345e4567-e89b-12d3-a456-426614174001';
+SET @caro_plain = REPLACE(@caro, '-', '');
+SET @dan = '445e4567-e89b-12d3-a456-426614174002';
+SET @dan_plain = REPLACE(@dan, '-', '');
+SET @eve = '545e4567-e89b-12d3-a456-426614174003';
+SET @eve_plain = REPLACE(@eve, '-', '');
+SET @fred = '645e4567-e89b-12d3-a456-426614174004';
+SET @fred_plain = REPLACE(@fred, '-', '');
+SET @gina = '745e4567-e89b-12d3-a456-426614174005';
+SET @hugo = '845e4567-e89b-12d3-a456-426614174006';
+SET @hugo_plain = REPLACE(@hugo, '-', '');
+SET @ivy = '945e4567-e89b-12d3-a456-426614174007';
+SET @ivy_plain = REPLACE(@ivy, '-', '');
+
+-- S19: username stored ONLY under the undashed spelling must survive an
+-- offline (empty-username) parent set called with the dashed spelling.
+INSERT INTO luckperms_players (uuid, username, primary_group) VALUES (@caro_plain, 'Caro', 'vip');
+INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
+VALUES (@caro_plain, 'group.vip', 1, 'global', 'global', 0, '{}');
+CALL beichen_perms_set_user_parent(@caro, '', 'donor');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_players WHERE REPLACE(uuid, '-', '') = @caro_plain) = 1, 'S19 una sola fila de jugador entre ambas grafias');
+CALL tp_assert((SELECT uuid FROM luckperms_players WHERE REPLACE(uuid, '-', '') = @caro_plain) = @caro, 'S19 consolidado con guiones');
+CALL tp_assert((SELECT username FROM luckperms_players WHERE uuid = @caro) = 'Caro', 'S19 username solo-undashed preservado (no null)');
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @caro) = 'donor', 'S19 primary donor');
+CALL tp_assert((SELECT permission FROM luckperms_user_permissions WHERE REPLACE(uuid, '-', '') = @caro_plain) = 'group.donor', 'S19 unico padre donor');
+
+-- S20: reverse spellings -- username only under dashed, input undashed.
+INSERT INTO luckperms_players (uuid, username, primary_group) VALUES (@dan, 'Dan', 'vip');
+INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
+VALUES (@dan, 'group.vip', 1, 'global', 'global', 0, '{}');
+CALL beichen_perms_set_user_parent(@dan_plain, '', 'staff');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_players WHERE REPLACE(uuid, '-', '') = @dan_plain) = 1, 'S20 una sola fila de jugador');
+CALL tp_assert((SELECT uuid FROM luckperms_players WHERE REPLACE(uuid, '-', '') = @dan_plain) = @dan, 'S20 consolidado con guiones');
+CALL tp_assert((SELECT username FROM luckperms_players WHERE uuid = @dan) = 'Dan', 'S20 username dashed preservado con input undashed');
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @dan) = 'staff', 'S20 primary staff');
+
+-- S21: dashed row holds only the null placeholder, plain row holds the real
+-- name: the real name wins offline; an explicit name always wins.
+INSERT INTO luckperms_players (uuid, username, primary_group)
+VALUES (@eve, 'null', 'vip'), (@eve_plain, 'EveReal', 'vip');
+INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
+VALUES (@eve_plain, 'group.vip', 1, 'global', 'global', 0, '{}');
+CALL beichen_perms_set_user_parent(@eve_plain, '', 'donor');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_players WHERE REPLACE(uuid, '-', '') = @eve_plain) = 1, 'S21 filas duplicadas consolidadas');
+CALL tp_assert((SELECT username FROM luckperms_players WHERE uuid = @eve) = 'EveReal', 'S21 nombre real undashed gana sobre placeholder null dashed');
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @eve) = 'donor', 'S21 primary donor');
+CALL beichen_perms_set_user_parent(@eve, 'EveNew', 'vip');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT username FROM luckperms_players WHERE uuid = @eve) = 'EveNew', 'S21 username explicito siempre gana');
+
+-- S22: parent remove repairs a stale stored primary in the same transaction
+-- (first remaining global true parent in resolver order, else default),
+-- called with either spelling; removing a non-primary or a merely scoped
+-- membership leaves the stored primary alone.
+INSERT INTO luckperms_players (uuid, username, primary_group) VALUES (@fred, 'Fred', 'vip');
+INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
+VALUES (@fred, 'group.vip', 1, 'global', 'global', 0, '{}'),
+       (@fred, 'group.donor', 1, 'global', 'global', 0, '{}'),
+       (@fred, 'group.staff', 1, 'global', 'global', 0, '{}');
+CALL beichen_perms_unset_user_permission(@fred_plain, 'group.vip', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @fred) = 'donor', 'S22 primary reparado a donor (primer global restante)');
+CALL tp_assert((SELECT username FROM luckperms_players WHERE uuid = @fred) = 'Fred', 'S22 username preservado en parent remove');
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_user_permissions WHERE uuid = @fred AND LEFT(LOWER(permission), 6) = 'group.') = 2, 'S22 quedan donor y staff');
+CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S22 reparacion sin bump extra');
+CALL beichen_perms_unset_user_permission(@fred, 'group.donor', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @fred) = 'staff', 'S22 primary reparado a staff');
+CALL beichen_perms_unset_user_permission(@fred_plain, 'group.staff', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @fred) = 'default', 'S22 sin padres globales restantes: primary default');
+CALL beichen_perms_set_user_parent(@fred, 'Fred', 'vip');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_user_permission(@fred, 'group.donor', 1, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_unset_user_permission(@fred, 'group.donor', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @fred) = 'vip', 'S22 quitar un padre no-primario no mueve el primario');
+CALL beichen_perms_set_user_permission(@fred, 'group.vip', 1, 'hub', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_unset_user_permission(@fred, 'group.vip', 'hub', 'global', '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @fred) = 'vip', 'S22 quitar la membresia scoped no mueve el primario global');
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_user_permissions WHERE uuid = @fred AND permission = 'group.vip' AND server = 'global') = 1, 'S22 membresia global intacta tras unset scoped');
+
+-- S23: replacing a true global membership with a deny also repairs primary.
+INSERT INTO luckperms_players (uuid, username, primary_group) VALUES (@gina, 'Gina', 'staff');
+INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
+VALUES (@gina, 'group.staff', 1, 'global', 'global', 0, '{}'),
+       (@gina, 'group.vip', 1, 'global', 'global', 0, '{}');
+CALL beichen_perms_set_user_permission(@gina, 'group.staff', 0, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT value FROM luckperms_user_permissions WHERE uuid = @gina AND permission = 'group.staff') = 0, 'S23 deny aplicado');
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @gina) = 'vip', 'S23 primary reparado a vip tras deny');
+
+-- S24: user parent add vs group delete -- after the delete, neither a parent
+-- add nor a parent set may resurrect the group as a dangling node.
+CALL beichen_perms_create_group('newg');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_user_permission(@hugo, 'group.newg', 1, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL tp_expect_fail_delete_group('newg', 'S24 borrar grupo heredado por parent add de usuario debe fallar');
+CALL beichen_perms_unset_user_permission(@hugo_plain, 'group.newg', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_delete_group('newg');
+SET @rev = @rev + 1;
+CALL tp_expect_fail_user_perm(@hugo, 'group.newg', 1, 'S24 parent add a grupo borrado debe fallar');
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_user_permissions WHERE REPLACE(uuid, '-', '') = @hugo_plain AND permission = 'group.newg') = 0, 'S24 sin nodo colgante resucitado');
+CALL tp_expect_fail_parent_set(@hugo_plain, '', 'newg', 'S24 parent set a grupo borrado debe fallar (grafia undashed)');
+CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S24 rechazos sin bump');
+
+-- S25: group parent add vs group delete, same guard for the group holder.
+CALL beichen_perms_create_group('parentg');
+SET @rev = @rev + 1;
+CALL beichen_perms_create_group('childg');
+SET @rev = @rev + 1;
+CALL beichen_perms_set_group_permission('parentg', 'group.childg', 1, 'global', 'global', 0, '{}');
+SET @rev = @rev + 1;
+CALL tp_expect_fail_delete_group('childg', 'S25 borrar grupo heredado por otro grupo debe fallar');
+CALL beichen_perms_unset_group_permission('parentg', 'group.childg', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL beichen_perms_delete_group('childg');
+SET @rev = @rev + 1;
+CALL tp_expect_fail_group_perm('parentg', 'group.childg', 1, 'S25 parent add de grupo a destino borrado debe fallar');
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_group_permissions WHERE name = 'parentg' AND permission = 'group.childg') = 0, 'S25 sin nodo de grupo colgante resucitado');
+CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S25 rechazos sin bump');
+
+-- S26: parent remove via dashed input repairs a players row that exists
+-- only under the undashed spelling, preserving its username.
+INSERT INTO luckperms_players (uuid, username, primary_group) VALUES (@ivy_plain, 'IvyPlain', 'vip');
+INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
+VALUES (@ivy_plain, 'group.vip', 1, 'global', 'global', 0, '{}'),
+       (@ivy_plain, 'group.donor', 1, 'global', 'global', 0, '{}');
+CALL beichen_perms_unset_user_permission(@ivy, 'group.vip', 'global', 'global', '{}');
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_players WHERE REPLACE(uuid, '-', '') = @ivy_plain) = 1, 'S26 una sola fila de jugador');
+CALL tp_assert((SELECT username FROM luckperms_players WHERE uuid = @ivy_plain) = 'IvyPlain', 'S26 username undashed preservado');
+CALL tp_assert((SELECT primary_group FROM luckperms_players WHERE uuid = @ivy_plain) = 'donor', 'S26 primary reparado en la fila undashed');
+CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S19-26 revision coherente (una por escritura efectiva)');
 
 SELECT 'TODO OK: semantica de procedimientos verificada' AS resultado;
 SELECT revision FROM beichen_permission_revision WHERE id = 1;

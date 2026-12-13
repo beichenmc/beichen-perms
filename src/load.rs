@@ -739,6 +739,16 @@ impl Loader {
         self.offline_cache.get(uuid).and_then(|e| e.last_resolved.as_ref())
     }
 
+    /// Whether `uuid` has both cached rows and a resolution to inspect.
+    ///
+    /// False on every cache miss: never loaded, load still in flight, evicted
+    /// from the offline LRU by an offline write ([`Loader::refresh_user`]), or
+    /// a publish was refused. Inspection commands must say "not loaded" on a
+    /// miss instead of rendering the empty defaults as a real result.
+    pub fn user_loaded(&self, uuid: &str) -> bool {
+        self.user_rows(uuid).is_some() && self.resolved_for(uuid).is_some()
+    }
+
     /// The context `uuid` currently resolves in (admin inspection).
     pub fn context_for(&self, uuid: &str) -> Context {
         self.context_of(uuid)
@@ -1506,18 +1516,22 @@ mod tests {
         loader.forget(ALICE);
         assert_eq!(loader.offline_cache_len(), 1);
 
+        assert!(loader.user_loaded(ALICE), "retained loaded rows resolve as inspectable");
+
         // Offline write on previously seen ALICE: must evict offline_cache and queue NO query.
         loader.refresh_user(ALICE, false);
         assert_eq!(loader.offline_cache_len(), 0);
         assert!(loader.owed().is_empty(), "offline write must not queue a DB fetch");
         assert!(loader.resolved_for(ALICE).is_none());
         assert!(loader.user_rows(ALICE).is_none());
+        assert!(!loader.user_loaded(ALICE), "evicted after an offline write: inspection must report a miss, not empty data");
 
         // Offline write on never-seen BOB: must not pollute published/cache or queue a query.
         loader.refresh_user(BOB_UUID, false);
         assert!(loader.owed().is_empty());
         assert!(loader.resolved_for(BOB_UUID).is_none());
         assert!(loader.user_rows(BOB_UUID).is_none());
+        assert!(!loader.user_loaded(BOB_UUID), "never-seen offline target is a cache miss");
 
         // When ALICE later rejoins, there is no stale tick-0 snapshot, and the DB load publishes
         // her newly written permission.
@@ -1577,6 +1591,7 @@ mod tests {
         loader.publish_refused(ALICE, true);
         assert!(loader.resolved_for(ALICE).is_none());
         assert!(loader.user_rows(ALICE).is_some());
+        assert!(!loader.user_loaded(ALICE), "rows without a resolution are not inspectable as a result yet");
         loader.request_fresh(ALICE);
         loader.owed();
         loader.got_player(ALICE, None);

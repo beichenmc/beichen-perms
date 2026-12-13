@@ -11,6 +11,7 @@ All notable changes to `beichen-perms` are documented in this file.
 
 ### Fixed
 - `/lp` root gate now matches the host command tree for every alias: operators with no explicit `perms.*` verdict resolve the nodes through the declared `op` defaults in `[permissions]` (an explicit deny still wins over the default), and senders holding none of `perms.inspect`/`perms.admin`/`perms.verbose` are refused typed execution too — including `info`/`help` — instead of receiving a response for a command hidden from them.
+- Offline `parent set` no longer loses a username stored only under the undashed UUID spelling (it is captured before the players row is consolidated to the dashed spelling), and removing a primary membership (`parent remove`, or replacing it with a deny) atomically repairs the stored `primary_group` to the first remaining global parent or `default`. Parent-add writes now take the target group's lock and require it to exist, so a group deleted concurrently cannot be resurrected as a dangling inheritance node. `info`/`tree`/`check`/`editor` for a user whose data is not loaded on this server (including right after an offline write evicted the cached entry) now report a cache miss instead of empty nodes or «sin establecer».
 
 ## [0.1.2] - 2026-12-09
 
