@@ -47,6 +47,10 @@
 # group_create = "CALL beichen_perms_create_group(?)"
 # group_delete = "CALL beichen_perms_delete_group(?)"
 # user_parent_set = "CALL beichen_perms_set_user_parent(?, ?, ?)"
+# user_meta_set = "CALL beichen_perms_set_user_meta(?, ?, ?, ?, ?, ?, ?, ?, ?)"
+# user_meta_clear = "CALL beichen_perms_clear_user_meta(?, ?, ?, ?, ?, ?)"
+# group_meta_set = "CALL beichen_perms_set_group_meta(?, ?, ?, ?, ?, ?, ?, ?, ?)"
+# group_meta_clear = "CALL beichen_perms_clear_group_meta(?, ?, ?, ?, ?, ?)"
 #
 # Parameter order (all values are bound as strings by the host):
 #   user_permission_set:    uuid, permission, value (1/0), server, world, expiry (unix secs, 0=permanent), contexts JSON
@@ -55,3 +59,7 @@
 #   group_permission_unset: group, permission, server, world, contexts JSON
 #   group_create/group_delete: group
 #   user_parent_set:        uuid, username (empty if offline/unknown), group (sole global parent + stored primary group)
+#   user_meta_set:          uuid, match_prefix, permission, value (1/0), server, world, expiry, contexts JSON, only_temp (1/0)
+#   user_meta_clear:        uuid, match_prefix (prefix./suffix./meta./ALL_META), server, world, contexts JSON, only_temp (1/0)
+#   group_meta_set:         group, match_prefix, permission, value (1/0), server, world, expiry, contexts JSON, only_temp (1/0)
+#   group_meta_clear:       group, match_prefix (prefix./suffix./meta./ALL_META), server, world, contexts JSON, only_temp (1/0)

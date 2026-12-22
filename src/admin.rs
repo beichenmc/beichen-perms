@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::resolve::{Context, GroupTable, PermNode, Resolved, normalize_group};
+use crate::resolve::{Context, GroupTable, PermNode, Resolved, escape_meta, normalize_group};
 
 /// Canonical named write statements (guest sends the name + string params only).
 pub const STMT_USER_PERMISSION_SET: &str = "user_permission_set";
@@ -19,6 +19,10 @@ pub const STMT_GROUP_PERMISSION_UNSET: &str = "group_permission_unset";
 pub const STMT_GROUP_CREATE: &str = "group_create";
 pub const STMT_GROUP_DELETE: &str = "group_delete";
 pub const STMT_USER_PARENT_SET: &str = "user_parent_set";
+pub const STMT_USER_META_SET: &str = "user_meta_set";
+pub const STMT_USER_META_CLEAR: &str = "user_meta_clear";
+pub const STMT_GROUP_META_SET: &str = "group_meta_set";
+pub const STMT_GROUP_META_CLEAR: &str = "group_meta_clear";
 
 /// (name, canonical example SQL, parameter order) — the operator copies these
 /// into `[db.luckperms-write.statements]` in server.toml; the guest cannot
@@ -60,6 +64,26 @@ pub const WRITE_STATEMENTS: &[(&str, &str, &str)] = &[
         "CALL beichen_perms_set_user_parent(?, ?, ?)",
         "uuid, username (empty if offline/unknown), group",
     ),
+    (
+        STMT_USER_META_SET,
+        "CALL beichen_perms_set_user_meta(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "uuid, match_prefix, permission, value (1/0), server, world, expiry (unix secs, 0=permanent), contexts JSON, only_temp (1/0)",
+    ),
+    (
+        STMT_USER_META_CLEAR,
+        "CALL beichen_perms_clear_user_meta(?, ?, ?, ?, ?, ?)",
+        "uuid, match_prefix (or ALL_META), server, world, contexts JSON, only_temp (1/0)",
+    ),
+    (
+        STMT_GROUP_META_SET,
+        "CALL beichen_perms_set_group_meta(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "group, match_prefix, permission, value (1/0), server, world, expiry (unix secs, 0=permanent), contexts JSON, only_temp (1/0)",
+    ),
+    (
+        STMT_GROUP_META_CLEAR,
+        "CALL beichen_perms_clear_group_meta(?, ?, ?, ?, ?, ?)",
+        "group, match_prefix (or ALL_META), server, world, contexts JSON, only_temp (1/0)",
+    ),
 ];
 
 /// A resolved command holder.
@@ -76,6 +100,56 @@ impl Holder {
         match self {
             Holder::User { uuid, name } => format!("usuario {}", name.as_deref().unwrap_or(uuid)),
             Holder::Group { name } => format!("grupo {name}"),
+        }
+    }
+}
+
+/// Prefix or suffix meta node kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AffixKind {
+    Prefix,
+    Suffix,
+}
+
+impl AffixKind {
+    fn marker(self) -> &'static str {
+        match self {
+            AffixKind::Prefix => "prefix.",
+            AffixKind::Suffix => "suffix.",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            AffixKind::Prefix => "prefijo",
+            AffixKind::Suffix => "sufijo",
+        }
+    }
+}
+
+/// Which category of meta nodes `meta clear` / `clearprefixes` / `clearsuffixes` removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaClearScope {
+    All,
+    Meta,
+    Prefixes,
+    Suffixes,
+}
+
+impl MetaClearScope {
+    fn match_prefix(self) -> &'static str {
+        match self {
+            MetaClearScope::All => "ALL_META",
+            MetaClearScope::Meta => "meta.",
+            MetaClearScope::Prefixes => "prefix.",
+            MetaClearScope::Suffixes => "suffix.",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            MetaClearScope::All => "todo meta/prefijos/sufijos",
+            MetaClearScope::Meta => "nodos meta",
+            MetaClearScope::Prefixes => "prefijos",
+            MetaClearScope::Suffixes => "sufijos",
         }
     }
 }
@@ -102,6 +176,43 @@ pub enum Action {
     ParentAdd { holder: Holder, group: String, expiry: i64, contexts: Vec<(String, String)> },
     ParentRemove { holder: Holder, group: String, contexts: Vec<(String, String)> },
     ParentSet { holder: Holder, group: String },
+    MetaInfo(Holder),
+    MetaSet {
+        holder: Holder,
+        key: String,
+        value: String,
+        expiry: i64,
+        contexts: Vec<(String, String)>,
+        only_temp: bool,
+    },
+    MetaUnset {
+        holder: Holder,
+        key: String,
+        contexts: Vec<(String, String)>,
+        only_temp: bool,
+    },
+    MetaClear {
+        holder: Holder,
+        scope: MetaClearScope,
+        contexts: Vec<(String, String)>,
+    },
+    MetaAffixSet {
+        holder: Holder,
+        kind: AffixKind,
+        priority: i32,
+        text: String,
+        replace: bool,
+        expiry: i64,
+        contexts: Vec<(String, String)>,
+    },
+    MetaAffixRemove {
+        holder: Holder,
+        kind: AffixKind,
+        priority: i32,
+        text: Option<String>,
+        contexts: Vec<(String, String)>,
+        only_temp: bool,
+    },
     GroupCreate { name: String },
     GroupDelete { name: String },
 }
@@ -117,6 +228,11 @@ impl Action {
                 | Action::ParentAdd { .. }
                 | Action::ParentRemove { .. }
                 | Action::ParentSet { .. }
+                | Action::MetaSet { .. }
+                | Action::MetaUnset { .. }
+                | Action::MetaClear { .. }
+                | Action::MetaAffixSet { .. }
+                | Action::MetaAffixRemove { .. }
                 | Action::GroupCreate { .. }
                 | Action::GroupDelete { .. }
         )
@@ -133,6 +249,11 @@ impl Action {
                 | Action::ParentAdd { .. }
                 | Action::ParentRemove { .. }
                 | Action::ParentSet { .. }
+                | Action::MetaSet { .. }
+                | Action::MetaUnset { .. }
+                | Action::MetaClear { .. }
+                | Action::MetaAffixSet { .. }
+                | Action::MetaAffixRemove { .. }
                 | Action::GroupCreate { .. }
                 | Action::GroupDelete { .. }
         )
@@ -195,6 +316,12 @@ impl LpCaps {
                     if matches!(s.as_str(), "permission" | "parent" | "parents") && !self.admin {
                         return Some(LpGate::Admin);
                     }
+                    if s == "meta" && !self.admin {
+                        let is_info = args.get(3).is_some_and(|v| v.eq_ignore_ascii_case("info"));
+                        if !is_info && args.get(3).is_some() {
+                            return Some(LpGate::Admin);
+                        }
+                    }
                 }
                 None
             }
@@ -206,6 +333,12 @@ impl LpCaps {
                     let s = third.to_ascii_lowercase();
                     if matches!(s.as_str(), "permission" | "parent" | "parents") && !self.admin {
                         return Some(LpGate::Admin);
+                    }
+                    if s == "meta" && !self.admin {
+                        let is_info = args.get(3).is_some_and(|v| v.eq_ignore_ascii_case("info"));
+                        if !is_info && args.get(3).is_some() {
+                            return Some(LpGate::Admin);
+                        }
                     }
                 }
                 None
@@ -257,17 +390,24 @@ impl LpGate {
 
 pub const HELP_LINES: &[&str] = &[
     "Permisos (/lp) — inspección:",
-    "  /lp user <jugador> info|tree|check <nodo>",
-    "  /lp group <grupo> info|tree|check <nodo>",
+    "  /lp user <jugador> info|tree|check <nodo>|meta info",
+    "  /lp group <grupo> info|tree|check <nodo>|meta info",
     "  /lp check <jugador> <nodo>   ·   /lp tree [user <jugador>|group <grupo>]",
     "Gestión (requiere perms.admin y autoridad de escritura):",
     "  /lp user <jugador> permission set <nodo> [true|false] [temp <duración>] [clave=valor ...]",
     "  /lp user <jugador> permission unset <nodo> [clave=valor ...]",
     "  /lp user <jugador> parent add|remove|set <grupo> [temp <duración>]",
+    "  /lp user|group <objetivo> meta set|settemp <clave> <valor> [duración] [clave=valor ...]",
+    "  /lp user|group <objetivo> meta unset|unsettemp <clave>   ·   meta clear [all|meta|prefixes|suffixes]",
+    "  /lp user|group <objetivo> meta setprefix|addprefix|addtempprefix <prioridad> <prefijo> [duración] [ctx...]",
+    "  /lp user|group <objetivo> meta removeprefix|removetempprefix <prioridad> [prefijo]   ·   clearprefixes",
+    "  /lp user|group <objetivo> meta setsuffix|addsuffix|addtempsuffix <prioridad> <sufijo> [duración] [ctx...]",
+    "  /lp user|group <objetivo> meta removesuffix|removetempsuffix <prioridad> [sufijo]   ·   clearsuffixes",
     "  /lp group <grupo> permission set|unset ...   ·   /lp group <grupo> parent add|remove <grupo>",
     "  /lp group create|delete <grupo>   ·   /lp editor [user <jugador>|group <grupo>] (local, sin web)",
     "  /lp sync (recargar)   ·   /lp verbose [on|off]   ·   /lp info",
     "Duraciones: 30s, 10m, 2h, 7d, 1w (combinables, ej. 1h30m). Contextos: server=, world=, gamemode=, dimension-type=.",
+    "Comillas: usa \"...\" o '...' para prefijos/sufijos con espacios o emoticonos (ej. \"&6⭐ [VIP] \").",
 ];
 
 fn err(msg: &str) -> String {
@@ -522,7 +662,7 @@ pub fn parse(
                 err(if is_user { "Falta el jugador: /lp user <jugador> ..." } else { "Falta el grupo: /lp group <grupo> ..." })
             })?;
             let holder = resolve_holder(is_user, target, resolve)?;
-            let sub_raw = cur.next().ok_or_else(|| err("Falta la acción (info, tree, check, permission, parent)."))?;
+            let sub_raw = cur.next().ok_or_else(|| err("Falta la acción (info, tree, check, permission, parent, meta)."))?;
             let sub = sub_raw.to_ascii_lowercase();
             match sub.as_str() {
                 "info" => Ok(if is_user { Action::UserInfo(holder) } else { Action::GroupInfo(holder) }),
@@ -580,7 +720,8 @@ pub fn parse(
                         _ => Err(format!("Verbo no reconocido: {verb} (usa add, remove o set).")),
                     }
                 }
-                _ => Err(format!("Acción no reconocida: {sub_raw} (info, tree, check, permission, parent).")),
+                "meta" => parse_meta_command(holder, cur.rest(), now),
+                _ => Err(format!("Acción no reconocida: {sub_raw} (info, tree, check, permission, parent, meta).")),
             }
         }
         other => Err(format!("Subcomando no reconocido: {other}. Escribe /lp help.")),
@@ -593,6 +734,226 @@ fn checked_node(raw: &str) -> Result<String, String> {
         Ok(node)
     } else {
         Err(format!("Nodo de permiso no válido: {raw}."))
+    }
+}
+
+/// Validate a meta key (lowercased by callers). Dots are allowed and escaped in storage keys.
+pub fn valid_meta_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Validate a meta value or prefix/suffix text (preserves colors, MiniMessage tags, spaces, and Unicode).
+pub fn valid_meta_value(text: &str) -> bool {
+    !text.is_empty()
+        && !text.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+        && escape_meta(text).len() <= 450
+}
+
+fn checked_meta_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim().to_ascii_lowercase();
+    if valid_meta_key(&key) {
+        Ok(key)
+    } else {
+        Err(format!("Clave meta no válida: {raw}."))
+    }
+}
+
+fn checked_meta_value(text: String, label: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Err(format!("El {label} no puede estar vacío."));
+    }
+    if !valid_meta_value(&text) {
+        return Err(format!("El {label} no es válido (sin saltos de línea/NUL y máximo 450 bytes escapados)."));
+    }
+    Ok(text)
+}
+
+/// Consume one meta value or prefix/suffix text starting at `tokens[*pos]`.
+/// Re-joins whitespace-split tokens when surrounded by matching `"` or `'` quotes,
+/// supporting `\"`, `\'`, and `\\` escapes inside quoted strings.
+fn consume_meta_value(tokens: &[String], pos: &mut usize, label: &str) -> Result<String, String> {
+    let first = tokens
+        .get(*pos)
+        .ok_or_else(|| format!("Falta el {label}."))?;
+    let mut chars = first.chars();
+    let Some(quote @ ('"' | '\'')) = chars.next() else {
+        *pos += 1;
+        return checked_meta_value(first.clone(), label);
+    };
+
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut tok_idx = *pos;
+    loop {
+        let slice = if tok_idx == *pos { &first[quote.len_utf8()..] } else { tokens[tok_idx].as_str() };
+        for (idx, ch) in slice.char_indices() {
+            if escaped {
+                if ch == quote || ch == '\\' {
+                    out.push(ch);
+                } else {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                if idx + ch.len_utf8() != slice.len() {
+                    return Err(format!("Texto inesperado tras la comilla de cierre en {label}."));
+                }
+                *pos = tok_idx + 1;
+                return checked_meta_value(out, label);
+            }
+            out.push(ch);
+        }
+        tok_idx += 1;
+        if tok_idx >= tokens.len() {
+            return Err(format!("Comilla sin cerrar en el {label}."));
+        }
+        // Tokens came from whitespace splitting, so restore the separating space.
+        out.push(' ');
+    }
+}
+
+fn parse_priority(raw: &str) -> Result<i32, String> {
+    raw.trim()
+        .parse::<i32>()
+        .map_err(|_| format!("Prioridad no válida: {raw} (usa un número entero, ej. 100)."))
+}
+
+fn is_context_start(tokens: &[String], pos: usize) -> bool {
+    let Some(tok) = tokens.get(pos) else {
+        return false;
+    };
+    if tok.starts_with('"') || tok.starts_with('\'') {
+        return false;
+    }
+    if tok.contains('=') {
+        return true;
+    }
+    tok.eq_ignore_ascii_case("in") && tokens.get(pos + 1).is_some_and(|n| n.contains('='))
+}
+
+fn parse_meta_command(holder: Holder, args: &[String], now: i64) -> Result<Action, String> {
+    let Some(verb_raw) = args.first() else {
+        return Err("Uso: meta info|set|settemp|unset|unsettemp|clear|setprefix|addprefix|addtempprefix|removeprefix|removetempprefix|clearprefixes|setsuffix|addsuffix|addtempsuffix|removesuffix|removetempsuffix|clearsuffixes ...".into());
+    };
+    let verb = verb_raw.to_ascii_lowercase();
+    let tail = &args[1..];
+    match verb.as_str() {
+        "info" => {
+            if !tail.is_empty() {
+                return Err("Uso: meta info.".into());
+            }
+            Ok(Action::MetaInfo(holder))
+        }
+        "set" | "settemp" => {
+            let is_temp = verb == "settemp";
+            let mut pos = 0;
+            let key_raw = tail.get(pos).ok_or_else(|| {
+                err(if is_temp {
+                    "Uso: meta settemp <clave> <valor> <duración> [clave=valor ...]."
+                } else {
+                    "Uso: meta set <clave> <valor> [temp <duración>] [clave=valor ...]."
+                })
+            })?;
+            let key = checked_meta_key(key_raw)?;
+            pos += 1;
+            let value = consume_meta_value(tail, &mut pos, "valor")?;
+            let (_, expiry, contexts) = scan_tail(&tail[pos..], now, false, true)?;
+            if is_temp && expiry == 0 {
+                return Err("`settemp` necesita una duración: meta settemp <clave> <valor> <duración>.".into());
+            }
+            Ok(Action::MetaSet {
+                holder,
+                key,
+                value,
+                expiry,
+                contexts,
+                only_temp: is_temp,
+            })
+        }
+        "unset" | "unsettemp" => {
+            let is_temp = verb == "unsettemp";
+            let key_raw = tail.first().ok_or_else(|| {
+                err(if is_temp {
+                    "Uso: meta unsettemp <clave> [clave=valor ...]."
+                } else {
+                    "Uso: meta unset <clave> [clave=valor ...]."
+                })
+            })?;
+            let key = checked_meta_key(key_raw)?;
+            let (_, _, contexts) = scan_tail(&tail[1..], now, false, false)?;
+            Ok(Action::MetaUnset { holder, key, contexts, only_temp: is_temp })
+        }
+        "clear" => {
+            let (scope, ctx_start) = match tail.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+                None => (MetaClearScope::All, 0),
+                Some("all") => (MetaClearScope::All, 1),
+                Some("meta") => (MetaClearScope::Meta, 1),
+                Some("prefix" | "prefixes") => (MetaClearScope::Prefixes, 1),
+                Some("suffix" | "suffixes") => (MetaClearScope::Suffixes, 1),
+                Some(_) if is_context_start(tail, 0) => (MetaClearScope::All, 0),
+                Some(other) => {
+                    return Err(format!("Tipo no reconocido en `meta clear`: {other} (usa all, meta, prefixes o suffixes)."));
+                }
+            };
+            let (_, _, contexts) = scan_tail(&tail[ctx_start..], now, false, false)?;
+            Ok(Action::MetaClear { holder, scope, contexts })
+        }
+        "clearprefixes" => {
+            let (_, _, contexts) = scan_tail(tail, now, false, false)?;
+            Ok(Action::MetaClear { holder, scope: MetaClearScope::Prefixes, contexts })
+        }
+        "clearsuffixes" => {
+            let (_, _, contexts) = scan_tail(tail, now, false, false)?;
+            Ok(Action::MetaClear { holder, scope: MetaClearScope::Suffixes, contexts })
+        }
+        "setprefix" | "addprefix" | "addtempprefix" | "setsuffix" | "addsuffix" | "addtempsuffix" => {
+            let kind = if verb.ends_with("prefix") { AffixKind::Prefix } else { AffixKind::Suffix };
+            let replace = verb.starts_with("set");
+            let is_temp = verb.contains("temp");
+            let mut pos = 0;
+            let prio_raw = tail.get(pos).ok_or_else(|| {
+                format!("Uso: meta {verb} <prioridad> <{}>{} [clave=valor ...].", kind.label(), if is_temp { " <duración>" } else { "" })
+            })?;
+            let priority = parse_priority(prio_raw)?;
+            pos += 1;
+            let text = consume_meta_value(tail, &mut pos, kind.label())?;
+            let (_, expiry, contexts) = scan_tail(&tail[pos..], now, false, true)?;
+            if is_temp && expiry == 0 {
+                return Err(format!("`{verb}` necesita una duración: meta {verb} <prioridad> <{}> <duración>.", kind.label()));
+            }
+            Ok(Action::MetaAffixSet { holder, kind, priority, text, replace, expiry, contexts })
+        }
+        "removeprefix" | "removetempprefix" | "removesuffix" | "removetempsuffix" => {
+            let kind = if verb.ends_with("prefix") { AffixKind::Prefix } else { AffixKind::Suffix };
+            let is_temp = verb.contains("temp");
+            let mut pos = 0;
+            let prio_raw = tail.get(pos).ok_or_else(|| {
+                if is_temp {
+                    format!("Uso: meta {verb} <prioridad> [clave=valor ...].")
+                } else {
+                    format!("Uso: meta {verb} <prioridad> [{}] [clave=valor ...].", kind.label())
+                }
+            })?;
+            let priority = parse_priority(prio_raw)?;
+            pos += 1;
+            let text = if !is_temp && pos < tail.len() && !is_context_start(tail, pos) {
+                Some(consume_meta_value(tail, &mut pos, kind.label())?)
+            } else {
+                None
+            };
+            let (_, _, contexts) = scan_tail(&tail[pos..], now, false, false)?;
+            Ok(Action::MetaAffixRemove { holder, kind, priority, text, contexts, only_temp: is_temp })
+        }
+        other => Err(format!("Subcomando meta no reconocido: {other} (info, set, settemp, unset, unsettemp, clear, setprefix, addprefix, addtempprefix, removeprefix, removetempprefix, clearprefixes, setsuffix, addsuffix, addtempsuffix, removesuffix, removetempsuffix, clearsuffixes).")),
     }
 }
 
@@ -684,21 +1045,87 @@ fn unset_params(holder: &Holder, node: &str, contexts: &[(String, String)]) -> (
     }
 }
 
+fn meta_set_params(
+    holder: &Holder,
+    match_prefix: &str,
+    node: &str,
+    value: bool,
+    expiry: i64,
+    contexts: &[(String, String)],
+    only_temp: bool,
+) -> (&'static str, Vec<String>) {
+    let (server, world, json) = split_contexts(contexts);
+    let flag = if value { "1" } else { "0" };
+    let temp_flag = if only_temp { "1" } else { "0" };
+    match holder {
+        Holder::User { uuid, .. } => (
+            STMT_USER_META_SET,
+            vec![
+                uuid.clone(),
+                match_prefix.into(),
+                node.into(),
+                flag.into(),
+                server,
+                world,
+                expiry.to_string(),
+                json,
+                temp_flag.into(),
+            ],
+        ),
+        Holder::Group { name } => (
+            STMT_GROUP_META_SET,
+            vec![
+                name.clone(),
+                match_prefix.into(),
+                node.into(),
+                flag.into(),
+                server,
+                world,
+                expiry.to_string(),
+                json,
+                temp_flag.into(),
+            ],
+        ),
+    }
+}
+
+fn meta_clear_params(
+    holder: &Holder,
+    match_prefix: &str,
+    contexts: &[(String, String)],
+    only_temp: bool,
+) -> (&'static str, Vec<String>) {
+    let (server, world, json) = split_contexts(contexts);
+    let temp_flag = if only_temp { "1" } else { "0" };
+    match holder {
+        Holder::User { uuid, .. } => (
+            STMT_USER_META_CLEAR,
+            vec![uuid.clone(), match_prefix.into(), server, world, json, temp_flag.into()],
+        ),
+        Holder::Group { name } => (
+            STMT_GROUP_META_CLEAR,
+            vec![name.clone(), match_prefix.into(), server, world, json, temp_flag.into()],
+        ),
+    }
+}
+
 /// Plan the single named statement for a write action (`None` for non-writes).
 pub fn build_write(action: &Action) -> Option<WritePlan> {
-    let (holder, refresh_user) = match action {
+    let refresh_user = match action {
         Action::PermissionSet { holder, .. }
         | Action::PermissionUnset { holder, .. }
         | Action::ParentAdd { holder, .. }
         | Action::ParentRemove { holder, .. }
-        | Action::ParentSet { holder, .. } => (
-            Some(holder),
-            matches!(holder, Holder::User { .. }).then(|| match holder {
-                Holder::User { uuid, .. } => uuid.clone(),
-                Holder::Group { .. } => unreachable!(),
-            }),
-        ),
-        _ => (None, None),
+        | Action::ParentSet { holder, .. }
+        | Action::MetaSet { holder, .. }
+        | Action::MetaUnset { holder, .. }
+        | Action::MetaClear { holder, .. }
+        | Action::MetaAffixSet { holder, .. }
+        | Action::MetaAffixRemove { holder, .. } => match holder {
+            Holder::User { uuid, .. } => Some(uuid.clone()),
+            Holder::Group { .. } => None,
+        },
+        _ => None,
     };
     let (statement, params, description) = match action {
         Action::PermissionSet { holder, node, value, expiry, contexts } => {
@@ -727,6 +1154,45 @@ pub fn build_write(action: &Action) -> Option<WritePlan> {
             ),
             Holder::Group { .. } => return None,
         },
+        Action::MetaSet { holder, key, value, expiry, contexts, only_temp } => {
+            let match_prefix = format!("meta.{}.", escape_meta(key));
+            let node = format!("{match_prefix}{}", escape_meta(value));
+            let (s, p) = meta_set_params(holder, &match_prefix, &node, true, *expiry, contexts, *only_temp);
+            (s, p, format!("{}: meta {key} = {value}", holder.label()))
+        }
+        Action::MetaUnset { holder, key, contexts, only_temp } => {
+            let match_prefix = format!("meta.{}.", escape_meta(key));
+            let (s, p) = meta_clear_params(holder, &match_prefix, contexts, *only_temp);
+            let what = if *only_temp { "quitar meta temporal" } else { "quitar meta" };
+            (s, p, format!("{}: {what} {key}", holder.label()))
+        }
+        Action::MetaClear { holder, scope, contexts } => {
+            let (s, p) = meta_clear_params(holder, scope.match_prefix(), contexts, false);
+            (s, p, format!("{}: limpiar {}", holder.label(), scope.label()))
+        }
+        Action::MetaAffixSet { holder, kind, priority, text, replace, expiry, contexts } => {
+            let node = format!("{}{priority}.{}", kind.marker(), escape_meta(text));
+            if *replace {
+                let (s, p) = meta_set_params(holder, kind.marker(), &node, true, *expiry, contexts, false);
+                (s, p, format!("{}: establecer {} ({priority}) = {text}", holder.label(), kind.label()))
+            } else {
+                let (s, p) = set_params(holder, &node, true, *expiry, contexts);
+                (s, p, format!("{}: añadir {} ({priority}) = {text}", holder.label(), kind.label()))
+            }
+        }
+        Action::MetaAffixRemove { holder, kind, priority, text, contexts, only_temp } => match text {
+            Some(t) if !*only_temp => {
+                let node = format!("{}{priority}.{}", kind.marker(), escape_meta(t));
+                let (s, p) = unset_params(holder, &node, contexts);
+                (s, p, format!("{}: quitar {} ({priority}) = {t}", holder.label(), kind.label()))
+            }
+            _ => {
+                let match_prefix = format!("{}{priority}.", kind.marker());
+                let (s, p) = meta_clear_params(holder, &match_prefix, contexts, *only_temp);
+                let what = if *only_temp { "quitar temporal" } else { "quitar" };
+                (s, p, format!("{}: {what} {} de prioridad {priority}", holder.label(), kind.label()))
+            }
+        },
         Action::GroupCreate { name } => {
             (STMT_GROUP_CREATE, vec![name.clone()], format!("crear grupo {name}"))
         }
@@ -735,7 +1201,6 @@ pub fn build_write(action: &Action) -> Option<WritePlan> {
         }
         _ => return None,
     };
-    let _ = holder;
     Some(WritePlan { statement, params, description, refresh_user })
 }
 
@@ -832,6 +1297,67 @@ pub fn user_info_lines(
 pub fn group_info_lines(name: &str, rows: &[PermNode], now: i64) -> Vec<String> {
     let mut lines = vec![format!("Grupo {name}"), format!("  Nodos propios ({}):", rows.len())];
     lines.extend(own_node_lines(rows, now).into_iter().map(|l| format!("    {l}")));
+    lines
+}
+
+fn meta_entry_suffix(node: &PermNode, now: i64) -> String {
+    let mut extra = String::new();
+    if !node.value {
+        extra.push_str(" [false]");
+    }
+    if node.expiry != 0 {
+        extra.push_str(&format!(" (expira: {})", expiry_text(node.expiry, now)));
+    }
+    if node.set.is_invalid() {
+        extra.push_str(" [contextos no válidos]");
+    } else if !node.set.pairs().is_empty() {
+        let pairs: Vec<String> = node.set.pairs().iter().map(|(k, v)| format!("{k}={v}")).collect();
+        extra.push_str(&format!(" [{}]", pairs.join(", ")));
+    }
+    extra
+}
+
+/// `meta info` lines for a user or group from its loaded rows and effective prefix/suffix.
+pub fn meta_info_lines(
+    holder_label: &str,
+    rows: &[PermNode],
+    effective_prefix: Option<&str>,
+    effective_suffix: Option<&str>,
+    now: i64,
+) -> Vec<String> {
+    let mut prefixes: Vec<(i32, &str, &PermNode)> = Vec::new();
+    let mut suffixes: Vec<(i32, &str, &PermNode)> = Vec::new();
+    let mut metas: Vec<(&str, &str, &PermNode)> = Vec::new();
+    for node in rows {
+        if let Some((p, text)) = node.prefix_entry() {
+            prefixes.push((p, text, node));
+        } else if let Some((p, text)) = node.suffix_entry() {
+            suffixes.push((p, text, node));
+        } else if let Some((k, v)) = node.meta_entry() {
+            metas.push((k, v, node));
+        }
+    }
+    prefixes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    suffixes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    metas.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+
+    let mut lines = vec![
+        format!("Meta de {holder_label}"),
+        format!("  Prefijo efectivo: {}", effective_prefix.unwrap_or("(ninguno)")),
+        format!("  Sufijo efectivo: {}", effective_suffix.unwrap_or("(ninguno)")),
+        format!("  Prefijos propios ({}):", prefixes.len()),
+    ];
+    for (p, text, node) in prefixes {
+        lines.push(format!("    [{p}] {text}{}", meta_entry_suffix(node, now)));
+    }
+    lines.push(format!("  Sufijos propios ({}):", suffixes.len()));
+    for (p, text, node) in suffixes {
+        lines.push(format!("    [{p}] {text}{}", meta_entry_suffix(node, now)));
+    }
+    lines.push(format!("  Meta propio ({}):", metas.len()));
+    for (k, v, node) in metas {
+        lines.push(format!("    {k} = {v}{}", meta_entry_suffix(node, now)));
+    }
     lines
 }
 
@@ -985,7 +1511,7 @@ pub fn complete(args: &[String], ctx: &CompleteCtx) -> Vec<String> {
                 }
             }
             if prior.len() == 2 {
-                let mut subs = vec!["info".to_string(), "tree".to_string(), "check".to_string()];
+                let mut subs = vec!["info".to_string(), "tree".to_string(), "check".to_string(), "meta".to_string()];
                 if ctx.can_admin {
                     subs.extend(["permission", "parent"].iter().map(|s| s.to_string()));
                 }
@@ -993,7 +1519,79 @@ pub fn complete(args: &[String], ctx: &CompleteCtx) -> Vec<String> {
             }
             match (lower(2).as_str(), prior.len()) {
                 ("check", 3) => finish(names(&ctx.node_keys), &typed),
+                ("meta", 3) => {
+                    let mut v = vec!["info".to_string()];
+                    if ctx.can_admin {
+                        v.extend(
+                            [
+                                "set",
+                                "settemp",
+                                "unset",
+                                "unsettemp",
+                                "clear",
+                                "setprefix",
+                                "addprefix",
+                                "addtempprefix",
+                                "removeprefix",
+                                "removetempprefix",
+                                "clearprefixes",
+                                "setsuffix",
+                                "addsuffix",
+                                "addtempsuffix",
+                                "removesuffix",
+                                "removetempsuffix",
+                                "clearsuffixes",
+                            ]
+                            .iter()
+                            .map(|s| s.to_string()),
+                        );
+                    }
+                    finish(v, typed)
+                }
                 _ if !ctx.can_admin => Vec::new(),
+                ("meta", 4) => match lower(3).as_str() {
+                    "clear" => finish(
+                        ["all", "meta", "prefix", "prefixes", "suffix", "suffixes"]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        typed,
+                    ),
+                    "unset" | "unsettemp" => {
+                        let keys: Vec<String> = ctx
+                            .node_keys
+                            .iter()
+                            .filter_map(|k| k.strip_prefix("meta."))
+                            .filter_map(|rest| rest.split('.').next())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .collect();
+                        finish(keys, typed)
+                    }
+                    "removeprefix" | "removetempprefix" => {
+                        let prios: Vec<String> = ctx
+                            .node_keys
+                            .iter()
+                            .filter_map(|k| k.strip_prefix("prefix."))
+                            .filter_map(|rest| rest.split('.').next())
+                            .filter(|s| s.parse::<i32>().is_ok())
+                            .map(|s| s.to_string())
+                            .collect();
+                        finish(prios, typed)
+                    }
+                    "removesuffix" | "removetempsuffix" => {
+                        let prios: Vec<String> = ctx
+                            .node_keys
+                            .iter()
+                            .filter_map(|k| k.strip_prefix("suffix."))
+                            .filter_map(|rest| rest.split('.').next())
+                            .filter(|s| s.parse::<i32>().is_ok())
+                            .map(|s| s.to_string())
+                            .collect();
+                        finish(prios, typed)
+                    }
+                    _ => Vec::new(),
+                },
                 ("permission", 3) => finish(vec!["set".into(), "unset".into()], typed),
                 ("permission", 4) => finish(names(&ctx.node_keys), &typed),
                 ("permission", 5) if lower(3) == "set" => {
@@ -1248,7 +1846,7 @@ mod tests {
         // `/lp group vip <tab>` offers holder subcommands without create/delete.
         assert_eq!(
             complete(&args(&["group", "vip", ""]), &admin),
-            vec!["check", "info", "parent", "permission", "tree"]
+            vec!["check", "info", "meta", "parent", "permission", "tree"]
         );
 
         // Inspect-only sender does not see create/delete at depth 1 or delete targets at depth 2.
@@ -1413,5 +2011,241 @@ mod tests {
             assert!(example.contains(name), "example missing statement {name}");
             assert!(example.contains(sql), "example SQL drifted for {name}");
         }
+    }
+
+    #[test]
+    fn meta_prefix_suffix_quoted_emoticons_and_minimessage_parse_and_plan() {
+        let mut r = resolver_user();
+        // Simulated whitespace-split quoted prefix with legacy codes, emoji, and trailing space.
+        let action = parse(
+            &args(&["user", "Ana", "meta", "setprefix", "100", "\"&6⭐", "[VIP]", "\""]),
+            1000,
+            &mut r,
+        )
+        .unwrap();
+        let plan = build_write(&action).unwrap();
+        assert_eq!(plan.statement, STMT_USER_META_SET);
+        assert_eq!(
+            plan.params,
+            vec![
+                "123e4567-e89b-12d3-a456-426614174000",
+                "prefix.",
+                "prefix.100.&6⭐ [VIP] ",
+                "1",
+                "global",
+                "global",
+                "0",
+                "{}",
+                "0",
+            ]
+        );
+        assert_eq!(plan.refresh_user.as_deref(), Some("123e4567-e89b-12d3-a456-426614174000"));
+        assert!(action.requires_admin() && action.is_write());
+
+        // addprefix uses the existing user_permission_set statement and escapes MiniMessage `/` + `.`.
+        let action = parse(
+            &args(&[
+                "user",
+                "Ana",
+                "meta",
+                "addprefix",
+                "120",
+                "\"<gradient:#ff0000:#00ff00>✨v1.0</gradient>",
+                "\"",
+                "server=uhc",
+            ]),
+            1000,
+            &mut r,
+        )
+        .unwrap();
+        let plan = build_write(&action).unwrap();
+        assert_eq!(plan.statement, STMT_USER_PERMISSION_SET);
+        assert_eq!(plan.params[1], r"prefix.120.<gradient:#ff0000:#00ff00>✨v1\.0<\/gradient> ");
+        assert_eq!(plan.params[3], "uhc");
+
+        // addtempsuffix uses existing group_permission_set with expiry.
+        let action = parse(
+            &args(&["group", "vip", "meta", "addtempsuffix", "50", "'", "🔥'", "2h"]),
+            1000,
+            &mut r,
+        )
+        .unwrap();
+        let plan = build_write(&action).unwrap();
+        assert_eq!(plan.statement, STMT_GROUP_PERMISSION_SET);
+        assert_eq!(plan.params[0], "vip");
+        assert_eq!(plan.params[1], "suffix.50. 🔥");
+        assert_eq!(plan.params[5], (1000 + 7200).to_string());
+        assert_eq!(plan.refresh_user, None);
+
+        // Escaped quote inside double-quoted value and single-token quoted value.
+        let action = parse(
+            &args(&["user", "Ana", "meta", "setsuffix", "10", "\"\\\"👑\\\"\""]),
+            1000,
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!(build_write(&action).unwrap().params[2], "suffix.10.\"👑\"");
+
+        // Reject unclosed quote, empty quotes, and non-integer priority.
+        assert!(parse(&args(&["user", "Ana", "meta", "setprefix", "10", "\"&aopen"]), 0, &mut r).is_err());
+        assert!(parse(&args(&["user", "Ana", "meta", "setprefix", "10", "\"\""]), 0, &mut r).is_err());
+        assert!(parse(&args(&["user", "Ana", "meta", "setprefix", "abc", "x"]), 0, &mut r).is_err());
+    }
+
+    #[test]
+    fn meta_remove_clear_and_kv_subcommands_plan_correctly() {
+        let mut r = resolver_user();
+        // removeprefix WITH text -> exact existing user_permission_unset.
+        let rm_exact = parse(
+            &args(&["user", "Ana", "meta", "removeprefix", "100", "\"&6⭐", "[VIP]", "\""]),
+            0,
+            &mut r,
+        )
+        .unwrap();
+        let plan = build_write(&rm_exact).unwrap();
+        assert_eq!(plan.statement, STMT_USER_PERMISSION_UNSET);
+        assert_eq!(plan.params[1], "prefix.100.&6⭐ [VIP] ");
+
+        // removeprefix WITHOUT text (even when followed by context!) -> atomic prefix-priority clear.
+        let rm_prio = parse(&args(&["user", "Ana", "meta", "removeprefix", "100", "server=hub"]), 0, &mut r).unwrap();
+        let plan = build_write(&rm_prio).unwrap();
+        assert_eq!(plan.statement, STMT_USER_META_CLEAR);
+        assert_eq!(plan.params[1], "prefix.100.");
+        assert_eq!(plan.params[2], "hub");
+        assert_eq!(plan.params[5], "0");
+
+        // removetempsuffix -> only_temp = 1.
+        let rm_temp = parse(&args(&["group", "vip", "meta", "removetempsuffix", "25"]), 0, &mut r).unwrap();
+        let plan = build_write(&rm_temp).unwrap();
+        assert_eq!(plan.statement, STMT_GROUP_META_CLEAR);
+        assert_eq!(plan.params[1], "suffix.25.");
+        assert_eq!(plan.params[5], "1");
+
+        // clearprefixes / clearsuffixes / clear [scope].
+        let cp = parse(&args(&["user", "Ana", "meta", "clearprefixes"]), 0, &mut r).unwrap();
+        assert_eq!(build_write(&cp).unwrap().params[1], "prefix.");
+        let cs = parse(&args(&["group", "vip", "meta", "clearsuffixes"]), 0, &mut r).unwrap();
+        assert_eq!(build_write(&cs).unwrap().params[1], "suffix.");
+        let ca = parse(&args(&["user", "Ana", "meta", "clear", "server=hub"]), 0, &mut r).unwrap();
+        assert_eq!(build_write(&ca).unwrap().params[1], "ALL_META");
+        assert_eq!(build_write(&ca).unwrap().params[2], "hub");
+        let cm = parse(&args(&["user", "Ana", "meta", "clear", "meta"]), 0, &mut r).unwrap();
+        assert_eq!(build_write(&cm).unwrap().params[1], "meta.");
+
+        // meta set / settemp / unset / unsettemp with dotted key.
+        let mset = parse(&args(&["user", "Ana", "meta", "set", "Team.Color", "\"#FF5500", "🔥\""]), 100, &mut r).unwrap();
+        let plan = build_write(&mset).unwrap();
+        assert_eq!(plan.statement, STMT_USER_META_SET);
+        assert_eq!(plan.params[1], r"meta.team\.color.");
+        assert_eq!(plan.params[2], r"meta.team\.color.#FF5500 🔥");
+        assert_eq!(plan.params[8], "0");
+
+        let mtemp = parse(&args(&["user", "Ana", "meta", "settemp", "badge", "😎", "30m"]), 100, &mut r).unwrap();
+        let plan = build_write(&mtemp).unwrap();
+        assert_eq!(plan.params[6], "1900");
+        assert_eq!(plan.params[8], "1");
+        assert!(parse(&args(&["user", "Ana", "meta", "settemp", "badge", "😎"]), 100, &mut r).is_err());
+
+        let munset = parse(&args(&["group", "vip", "meta", "unsettemp", "badge"]), 100, &mut r).unwrap();
+        let plan = build_write(&munset).unwrap();
+        assert_eq!(plan.statement, STMT_GROUP_META_CLEAR);
+        assert_eq!(plan.params[1], "meta.badge.");
+        assert_eq!(plan.params[5], "1");
+    }
+
+    #[test]
+    fn meta_gate_completion_info_and_persistence_roundtrip() {
+        let inspect = LpCaps { inspect: true, ..Default::default() };
+        assert_eq!(inspect.pre_parse_gate(&args(&["user", "Ana", "meta", "info"])), None);
+        assert_eq!(inspect.pre_parse_gate(&args(&["group", "vip", "meta", "info"])), None);
+        assert_eq!(inspect.pre_parse_gate(&args(&["user", "Ana", "meta", "setprefix", "10", "x"])), Some(LpGate::Admin));
+        assert_eq!(inspect.pre_parse_gate(&args(&["group", "vip", "meta", "clear"])), Some(LpGate::Admin));
+        let verbose_only = LpCaps { verbose: true, ..Default::default() };
+        assert_eq!(verbose_only.pre_parse_gate(&args(&["user", "Ana", "meta", "info"])), Some(LpGate::Inspect));
+
+        let admin_ctx = CompleteCtx {
+            can_inspect: true,
+            can_admin: true,
+            online_names: vec!["Ana".into()],
+            group_names: vec!["default".into(), "vip".into()],
+            node_keys: vec![
+                "prefix.100.&6vip".into(),
+                "suffix.20.🔥".into(),
+                "meta.badge.👑".into(),
+                "app.join".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(complete(&args(&["user", "Ana", "meta", ""]), &admin_ctx).contains(&"setprefix".to_string()));
+        assert_eq!(complete(&args(&["user", "Ana", "meta", "unset", ""]), &admin_ctx), vec!["badge"]);
+        assert_eq!(complete(&args(&["user", "Ana", "meta", "removeprefix", ""]), &admin_ctx), vec!["100"]);
+        assert_eq!(complete(&args(&["group", "vip", "meta", "removesuffix", ""]), &admin_ctx), vec!["20"]);
+        assert!(complete(&args(&["user", "Ana", "meta", "clear", ""]), &admin_ctx).contains(&"prefixes".to_string()));
+        let inspect_ctx = CompleteCtx { can_admin: false, ..admin_ctx };
+        assert_eq!(complete(&args(&["user", "Ana", "meta", ""]), &inspect_ctx), vec!["info"]);
+
+        // Round-trip through SQL cell parser -> PermNode -> resolve_with -> meta_info_lines.
+        use crate::load::{Cell, parse_groups, parse_user};
+        let group_rows = vec![vec![
+            Cell::Text("vip".into()),
+            Cell::Text("prefix.100.&3[VIP] ".into()),
+            Cell::Int(1),
+            Cell::Text("global".into()),
+            Cell::Text("global".into()),
+            Cell::Int(0),
+            Cell::Text("{}".into()),
+        ]];
+        let user_rows = vec![
+            vec![
+                Cell::Text("group.vip".into()),
+                Cell::Int(1),
+                Cell::Text("global".into()),
+                Cell::Text("global".into()),
+                Cell::Int(0),
+                Cell::Text("{}".into()),
+            ],
+            vec![
+                Cell::Text(r"prefix.100.&6⭐ <red>BOSS<\/red> ".into()),
+                Cell::Int(1),
+                Cell::Text("global".into()),
+                Cell::Text("global".into()),
+                Cell::Int(0),
+                Cell::Text("{}".into()),
+            ],
+            vec![
+                Cell::Text("suffix.50. 🔥".into()),
+                Cell::Int(1),
+                Cell::Text("global".into()),
+                Cell::Text("global".into()),
+                Cell::Int(0),
+                Cell::Text("{}".into()),
+            ],
+            vec![
+                Cell::Text(r"meta.tag\.emoji.👑".into()),
+                Cell::Int(1),
+                Cell::Text("global".into()),
+                Cell::Text("global".into()),
+                Cell::Int(0),
+                Cell::Text("{}".into()),
+            ],
+        ];
+        let groups = parse_groups(&group_rows);
+        let parsed_user = parse_user(&user_rows);
+        let ctx = Context::from("global");
+        let resolved = resolve_with(&parsed_user, &groups, Some("vip"), crate::resolve::PrimaryCalc::ParentsByWeight, &ctx, 0);
+        // Equal priority 100: user overrides group, preserving emoticons & MiniMessage tags.
+        assert_eq!(resolved.prefix.as_deref(), Some("&6⭐ <red>BOSS</red> "));
+        assert_eq!(resolved.suffix.as_deref(), Some(" 🔥"));
+        let info = meta_info_lines(
+            "Ana",
+            &parsed_user,
+            resolved.prefix.as_deref(),
+            resolved.suffix.as_deref(),
+            0,
+        )
+        .join("\n");
+        assert!(info.contains("Prefijo efectivo: &6⭐ <red>BOSS</red> "), "{info}");
+        assert!(info.contains("Sufijo efectivo:  🔥"), "{info}");
+        assert!(info.contains("tag.emoji = 👑"), "{info}");
     }
 }

@@ -397,5 +397,36 @@ CALL tp_expect_fail_user_perm(@hugo, 'group.denyg', 0, 'S28 deny de usuario a gr
 CALL tp_expect_fail_group_perm('parentg', 'group.denyg', 0, 'S28 deny de grupo a destino borrado debe fallar');
 CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S19-28 revision coherente (una por escritura efectiva)');
 
+-- S29: user/group meta set & clear (atomic replace, only_temp flag, exact context scoping, revision bumps).
+CALL beichen_perms_set_user_meta(@hugo, 'prefix.', 'prefix.10.&7Old ', 1, 'global', 'global', 0, '{}', 0);
+SET @rev = @rev + 1;
+CALL beichen_perms_set_user_meta(@hugo, 'prefix.', 'prefix.50.&6New ', 1, 'global', 'global', 0, '{}', 0);
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_user_permissions WHERE REPLACE(uuid, '-', '') = @hugo_plain AND LEFT(LOWER(permission), 7) = 'prefix.') = 1, 'S29 set_user_meta reemplaza prefijo anterior');
+CALL beichen_perms_set_user_meta(@hugo, 'meta.badge.', 'meta.badge.perm', 1, 'global', 'global', 0, '{}', 0);
+SET @rev = @rev + 1;
+CALL beichen_perms_set_user_meta(@hugo, 'meta.badge.', 'meta.badge.temp', 1, 'global', 'global', 2000000000, '{}', 1);
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_user_permissions WHERE REPLACE(uuid, '-', '') = @hugo_plain AND LEFT(LOWER(permission), 11) = 'meta.badge.') = 2, 'S29 only_temp=1 conserva meta permanente');
+CALL beichen_perms_clear_user_meta(@hugo, 'meta.badge.', 'global', 'global', '{}', 1);
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_user_permissions WHERE REPLACE(uuid, '-', '') = @hugo_plain AND permission = 'meta.badge.perm') = 1, 'S29 clear only_temp=1 conserva permanente');
+CALL beichen_perms_clear_user_meta(@hugo, 'ALL_META', 'global', 'global', '{}', 0);
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_user_permissions WHERE REPLACE(uuid, '-', '') = @hugo_plain AND (LEFT(LOWER(permission), 7) IN ('prefix.', 'suffix.') OR LEFT(LOWER(permission), 5) = 'meta.')) = 0, 'S29 ALL_META limpia prefijos/sufijos/meta');
+-- No-op clear does not bump revision.
+CALL beichen_perms_clear_user_meta(@hugo, 'ALL_META', 'global', 'global', '{}', 0);
+CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S29 clear vacio sin bump');
+-- Group meta set/clear round-trip.
+CALL beichen_perms_set_group_meta('parentg', 'suffix.', 'suffix.10. old', 1, 'global', 'global', 0, '{}', 0);
+SET @rev = @rev + 1;
+CALL beichen_perms_set_group_meta('parentg', 'suffix.', 'suffix.20. new', 1, 'global', 'global', 0, '{}', 0);
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_group_permissions WHERE name = 'parentg' AND LEFT(LOWER(permission), 7) = 'suffix.') = 1, 'S29 set_group_meta reemplaza sufijo anterior');
+CALL beichen_perms_clear_group_meta('parentg', 'suffix.', 'global', 'global', '{}', 0);
+SET @rev = @rev + 1;
+CALL tp_assert((SELECT COUNT(*) FROM luckperms_group_permissions WHERE name = 'parentg' AND LEFT(LOWER(permission), 7) = 'suffix.') = 0, 'S29 clear_group_meta elimina sufijo');
+CALL tp_assert((SELECT revision FROM beichen_permission_revision WHERE id = 1) = @rev, 'S29 revision coherente');
+
 SELECT 'TODO OK: semantica de procedimientos verificada' AS resultado;
 SELECT revision FROM beichen_permission_revision WHERE id = 1;

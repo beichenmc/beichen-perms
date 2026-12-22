@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use crate::admin::{
     Action, CompleteCtx, Holder, LpCaps, WriteOutcome, WritePlan, build_write, check_verdict,
     classify_write_error, complete as complete_lp, group_info_lines, group_tree_lines, help_lines,
-    parse as parse_lp, user_info_lines, user_tree_lines,
+    meta_info_lines, parse as parse_lp, user_info_lines, user_tree_lines,
 };
 use crate::bindings;
 use crate::bindings::Guest;
@@ -828,6 +828,43 @@ fn handle_lp(sender: &CommandSender, args: &[String]) {
             }
         }
         Action::Check { holder, node } => reply_lines(&target, &check_lines(holder, node, now)),
+        Action::MetaInfo(Holder::User { uuid, name }) => {
+            let display = name.as_deref().unwrap_or(uuid);
+            match user_admin_data_if_loaded(uuid) {
+                Some((rows, resolved, _, _)) => {
+                    reply_lines(
+                        &target,
+                        &meta_info_lines(
+                            display,
+                            &rows,
+                            resolved.prefix.as_deref(),
+                            resolved.suffix.as_deref(),
+                            now,
+                        ),
+                    );
+                }
+                None => reply_lines(&target, &[user_not_loaded_line(display)]),
+            }
+        }
+        Action::MetaInfo(Holder::Group { name }) => {
+            let (rows, ctx) = with_state(|s| {
+                (
+                    s.loader.group_rows(name).map(<[crate::resolve::PermNode]>::to_vec).unwrap_or_default(),
+                    crate::resolve::Context::from(s.loader.context_for("").server.as_str()),
+                )
+            });
+            let (eff_prefix, eff_suffix) = crate::resolve::resolve_group_own_affixes(&rows, &ctx, now);
+            reply_lines(
+                &target,
+                &meta_info_lines(
+                    &format!("grupo {name}"),
+                    &rows,
+                    eff_prefix.as_deref(),
+                    eff_suffix.as_deref(),
+                    now,
+                ),
+            );
+        }
         _ => handle_lp_write(sender, &action),
     }
 }

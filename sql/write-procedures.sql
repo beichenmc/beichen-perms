@@ -563,3 +563,266 @@ BEGIN
     SET v_rel = RELEASE_LOCK(v_lock_u);
 END//
 DELIMITER ;
+
+-- ---------------------------------------------------------------------------
+-- user meta set: atomically replace rows matching p_match_prefix (prefix./suffix./meta.)
+-- in the exact (server, world, contexts) scope and insert p_permission.
+-- p_only_temp = 1 restricts deletion to temporary rows (expiry <> 0).
+-- Fail-closed: rejects empty/non-meta match prefixes or mismatched p_permission.
+-- ---------------------------------------------------------------------------
+DROP PROCEDURE IF EXISTS beichen_perms_set_user_meta;
+DELIMITER //
+CREATE PROCEDURE beichen_perms_set_user_meta(
+    IN p_uuid VARCHAR(64),
+    IN p_match_prefix VARCHAR(256),
+    IN p_permission VARCHAR(512),
+    IN p_value TINYINT,
+    IN p_server VARCHAR(256),
+    IN p_world VARCHAR(256),
+    IN p_expiry BIGINT,
+    IN p_contexts TEXT,
+    IN p_only_temp TINYINT
+)
+SQL SECURITY INVOKER
+BEGIN
+    DECLARE v_plain VARCHAR(32) DEFAULT '';
+    DECLARE v_dashed VARCHAR(36) DEFAULT '';
+    DECLARE v_lock VARCHAR(64) DEFAULT '';
+    DECLARE v_pat VARCHAR(256) DEFAULT '';
+    DECLARE v_rel INT DEFAULT 0;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        IF v_lock <> '' THEN SET v_rel = RELEASE_LOCK(v_lock); END IF;
+        RESIGNAL;
+    END;
+
+    SET v_plain = REPLACE(LOWER(p_uuid), '-', '');
+    IF CHAR_LENGTH(v_plain) <> 32 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: uuid invalido';
+    END IF;
+    SET v_pat = LOWER(p_match_prefix);
+    IF NOT (LEFT(v_pat, 7) IN ('prefix.', 'suffix.') OR LEFT(v_pat, 5) = 'meta.') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: prefijo de meta no valido';
+    END IF;
+    IF CHAR_LENGTH(p_permission) <= CHAR_LENGTH(v_pat)
+       OR LEFT(LOWER(p_permission), CHAR_LENGTH(v_pat)) <> v_pat THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: nodo meta incompatible con prefijo';
+    END IF;
+    SET v_dashed = CONCAT(SUBSTRING(v_plain, 1, 8), '-', SUBSTRING(v_plain, 9, 4), '-',
+                          SUBSTRING(v_plain, 13, 4), '-', SUBSTRING(v_plain, 17, 4), '-',
+                          SUBSTRING(v_plain, 21, 12));
+    SET v_lock = CONCAT('becp_u_', LEFT(MD5(v_plain), 32));
+    IF COALESCE(GET_LOCK(v_lock, 5), 0) <> 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
+    END IF;
+
+    START TRANSACTION;
+    DELETE FROM luckperms_user_permissions
+     WHERE uuid IN (v_plain, v_dashed)
+       AND LEFT(LOWER(permission), CHAR_LENGTH(v_pat)) = v_pat
+       AND server = p_server AND world = p_world AND contexts = p_contexts
+       AND (p_only_temp = 0 OR expiry <> 0);
+    INSERT INTO luckperms_user_permissions (uuid, permission, value, server, world, expiry, contexts)
+    VALUES (v_dashed, p_permission, p_value, p_server, p_world, p_expiry, p_contexts);
+    INSERT IGNORE INTO beichen_permission_revision (id, revision) VALUES (1, 0);
+    UPDATE beichen_permission_revision SET revision = revision + 1 WHERE id = 1;
+    COMMIT;
+    SET v_rel = RELEASE_LOCK(v_lock);
+END//
+DELIMITER ;
+
+-- ---------------------------------------------------------------------------
+-- user meta clear: delete user meta/prefix/suffix rows matching p_match_prefix
+-- (prefix.*, suffix.*, meta.*, or exact sentinel 'ALL_META') in the exact
+-- (server, world, contexts) scope. Idempotent; bumps revision only if rows deleted.
+-- ---------------------------------------------------------------------------
+DROP PROCEDURE IF EXISTS beichen_perms_clear_user_meta;
+DELIMITER //
+CREATE PROCEDURE beichen_perms_clear_user_meta(
+    IN p_uuid VARCHAR(64),
+    IN p_match_prefix VARCHAR(256),
+    IN p_server VARCHAR(256),
+    IN p_world VARCHAR(256),
+    IN p_contexts TEXT,
+    IN p_only_temp TINYINT
+)
+SQL SECURITY INVOKER
+BEGIN
+    DECLARE v_plain VARCHAR(32) DEFAULT '';
+    DECLARE v_dashed VARCHAR(36) DEFAULT '';
+    DECLARE v_lock VARCHAR(64) DEFAULT '';
+    DECLARE v_pat VARCHAR(256) DEFAULT '';
+    DECLARE v_n INT DEFAULT 0;
+    DECLARE v_rel INT DEFAULT 0;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        IF v_lock <> '' THEN SET v_rel = RELEASE_LOCK(v_lock); END IF;
+        RESIGNAL;
+    END;
+
+    SET v_plain = REPLACE(LOWER(p_uuid), '-', '');
+    IF CHAR_LENGTH(v_plain) <> 32 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: uuid invalido';
+    END IF;
+    SET v_pat = LOWER(p_match_prefix);
+    IF p_match_prefix <> 'ALL_META'
+       AND NOT (LEFT(v_pat, 7) IN ('prefix.', 'suffix.') OR LEFT(v_pat, 5) = 'meta.') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: prefijo de meta no valido';
+    END IF;
+    SET v_dashed = CONCAT(SUBSTRING(v_plain, 1, 8), '-', SUBSTRING(v_plain, 9, 4), '-',
+                          SUBSTRING(v_plain, 13, 4), '-', SUBSTRING(v_plain, 17, 4), '-',
+                          SUBSTRING(v_plain, 21, 12));
+    SET v_lock = CONCAT('becp_u_', LEFT(MD5(v_plain), 32));
+    IF COALESCE(GET_LOCK(v_lock, 5), 0) <> 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
+    END IF;
+
+    START TRANSACTION;
+    IF p_match_prefix = 'ALL_META' THEN
+        DELETE FROM luckperms_user_permissions
+         WHERE uuid IN (v_plain, v_dashed)
+           AND (LEFT(LOWER(permission), 7) IN ('prefix.', 'suffix.') OR LEFT(LOWER(permission), 5) = 'meta.')
+           AND server = p_server AND world = p_world AND contexts = p_contexts
+           AND (p_only_temp = 0 OR expiry <> 0);
+    ELSE
+        DELETE FROM luckperms_user_permissions
+         WHERE uuid IN (v_plain, v_dashed)
+           AND LEFT(LOWER(permission), CHAR_LENGTH(v_pat)) = v_pat
+           AND server = p_server AND world = p_world AND contexts = p_contexts
+           AND (p_only_temp = 0 OR expiry <> 0);
+    END IF;
+    SET v_n = ROW_COUNT();
+    IF v_n > 0 THEN
+        INSERT IGNORE INTO beichen_permission_revision (id, revision) VALUES (1, 0);
+        UPDATE beichen_permission_revision SET revision = revision + 1 WHERE id = 1;
+    END IF;
+    COMMIT;
+    SET v_rel = RELEASE_LOCK(v_lock);
+END//
+DELIMITER ;
+
+-- ---------------------------------------------------------------------------
+-- group meta set: atomically replace rows matching p_match_prefix (prefix./suffix./meta.)
+-- in the exact (server, world, contexts) scope and insert p_permission.
+-- Non-'default' groups must exist in luckperms_groups.
+-- ---------------------------------------------------------------------------
+DROP PROCEDURE IF EXISTS beichen_perms_set_group_meta;
+DELIMITER //
+CREATE PROCEDURE beichen_perms_set_group_meta(
+    IN p_group VARCHAR(128),
+    IN p_match_prefix VARCHAR(256),
+    IN p_permission VARCHAR(512),
+    IN p_value TINYINT,
+    IN p_server VARCHAR(256),
+    IN p_world VARCHAR(256),
+    IN p_expiry BIGINT,
+    IN p_contexts TEXT,
+    IN p_only_temp TINYINT
+)
+SQL SECURITY INVOKER
+BEGIN
+    DECLARE v_lock VARCHAR(64) DEFAULT '';
+    DECLARE v_pat VARCHAR(256) DEFAULT '';
+    DECLARE v_rel INT DEFAULT 0;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        IF v_lock <> '' THEN SET v_rel = RELEASE_LOCK(v_lock); END IF;
+        RESIGNAL;
+    END;
+
+    SET v_pat = LOWER(p_match_prefix);
+    IF NOT (LEFT(v_pat, 7) IN ('prefix.', 'suffix.') OR LEFT(v_pat, 5) = 'meta.') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: prefijo de meta no valido';
+    END IF;
+    IF CHAR_LENGTH(p_permission) <= CHAR_LENGTH(v_pat)
+       OR LEFT(LOWER(p_permission), CHAR_LENGTH(v_pat)) <> v_pat THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: nodo meta incompatible con prefijo';
+    END IF;
+    SET v_lock = CONCAT('becp_g_', LEFT(MD5(LOWER(p_group)), 32));
+    IF COALESCE(GET_LOCK(v_lock, 5), 0) <> 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
+    END IF;
+
+    START TRANSACTION;
+    IF LOWER(p_group) <> 'default'
+       AND NOT EXISTS (SELECT 1 FROM luckperms_groups WHERE LOWER(name) = LOWER(p_group)) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: el grupo destino no existe';
+    END IF;
+    DELETE FROM luckperms_group_permissions
+     WHERE LOWER(name) = LOWER(p_group)
+       AND LEFT(LOWER(permission), CHAR_LENGTH(v_pat)) = v_pat
+       AND server = p_server AND world = p_world AND contexts = p_contexts
+       AND (p_only_temp = 0 OR expiry <> 0);
+    INSERT INTO luckperms_group_permissions (name, permission, value, server, world, expiry, contexts)
+    VALUES (LOWER(p_group), p_permission, p_value, p_server, p_world, p_expiry, p_contexts);
+    INSERT IGNORE INTO beichen_permission_revision (id, revision) VALUES (1, 0);
+    UPDATE beichen_permission_revision SET revision = revision + 1 WHERE id = 1;
+    COMMIT;
+    SET v_rel = RELEASE_LOCK(v_lock);
+END//
+DELIMITER ;
+
+-- ---------------------------------------------------------------------------
+-- group meta clear: delete group meta/prefix/suffix rows matching p_match_prefix
+-- (prefix.*, suffix.*, meta.*, or exact sentinel 'ALL_META') in the exact
+-- (server, world, contexts) scope. Idempotent; bumps revision only if rows deleted.
+-- ---------------------------------------------------------------------------
+DROP PROCEDURE IF EXISTS beichen_perms_clear_group_meta;
+DELIMITER //
+CREATE PROCEDURE beichen_perms_clear_group_meta(
+    IN p_group VARCHAR(128),
+    IN p_match_prefix VARCHAR(256),
+    IN p_server VARCHAR(256),
+    IN p_world VARCHAR(256),
+    IN p_contexts TEXT,
+    IN p_only_temp TINYINT
+)
+SQL SECURITY INVOKER
+BEGIN
+    DECLARE v_lock VARCHAR(64) DEFAULT '';
+    DECLARE v_pat VARCHAR(256) DEFAULT '';
+    DECLARE v_n INT DEFAULT 0;
+    DECLARE v_rel INT DEFAULT 0;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        IF v_lock <> '' THEN SET v_rel = RELEASE_LOCK(v_lock); END IF;
+        RESIGNAL;
+    END;
+
+    SET v_pat = LOWER(p_match_prefix);
+    IF p_match_prefix <> 'ALL_META'
+       AND NOT (LEFT(v_pat, 7) IN ('prefix.', 'suffix.') OR LEFT(v_pat, 5) = 'meta.') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: prefijo de meta no valido';
+    END IF;
+    SET v_lock = CONCAT('becp_g_', LEFT(MD5(LOWER(p_group)), 32));
+    IF COALESCE(GET_LOCK(v_lock, 5), 0) <> 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'beichen-perms: bloqueo ocupado, reintenta';
+    END IF;
+
+    START TRANSACTION;
+    IF p_match_prefix = 'ALL_META' THEN
+        DELETE FROM luckperms_group_permissions
+         WHERE LOWER(name) = LOWER(p_group)
+           AND (LEFT(LOWER(permission), 7) IN ('prefix.', 'suffix.') OR LEFT(LOWER(permission), 5) = 'meta.')
+           AND server = p_server AND world = p_world AND contexts = p_contexts
+           AND (p_only_temp = 0 OR expiry <> 0);
+    ELSE
+        DELETE FROM luckperms_group_permissions
+         WHERE LOWER(name) = LOWER(p_group)
+           AND LEFT(LOWER(permission), CHAR_LENGTH(v_pat)) = v_pat
+           AND server = p_server AND world = p_world AND contexts = p_contexts
+           AND (p_only_temp = 0 OR expiry <> 0);
+    END IF;
+    SET v_n = ROW_COUNT();
+    IF v_n > 0 THEN
+        INSERT IGNORE INTO beichen_permission_revision (id, revision) VALUES (1, 0);
+        UPDATE beichen_permission_revision SET revision = revision + 1 WHERE id = 1;
+    END IF;
+    COMMIT;
+    SET v_rel = RELEASE_LOCK(v_lock);
+END//
+DELIMITER ;

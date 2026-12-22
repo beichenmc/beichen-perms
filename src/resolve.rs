@@ -139,6 +139,8 @@ enum NodeKind {
     Prefix(i32, String),
     /// `suffix.<priority>.<text>` (a `SuffixNode`).
     Suffix(i32, String),
+    /// `meta.<key>.<value>` (a `MetaNode`).
+    Meta(String, String),
 }
 
 /// One `luckperms_user_permissions` or `luckperms_group_permissions` row.
@@ -166,16 +168,19 @@ impl PermNode {
             NodeKind::Prefix(priority, text)
         } else if let Some((priority, text)) = parse_meta(&permission, "suffix.") {
             NodeKind::Suffix(priority, text)
+        } else if let Some((key, value)) = parse_meta_kv(&permission) {
+            NodeKind::Meta(key, value)
         } else {
             NodeKind::Permission
         };
         // Build canonical keys from parsed fields so `group.VIP`/`group.vip`, `weight.05`/`weight.5`,
-        // and escaped/unescaped prefix/suffix forms deduplicate.
+        // and escaped/unescaped prefix/suffix/meta forms deduplicate.
         let key = match &kind {
             NodeKind::Group(name) => format!("group.{name}"),
             NodeKind::Weight(weight) => format!("weight.{weight}"),
             NodeKind::Prefix(priority, text) => format!("prefix.{priority}.{}", escape_meta(text)),
             NodeKind::Suffix(priority, text) => format!("suffix.{priority}.{}", escape_meta(text)),
+            NodeKind::Meta(key, value) => format!("meta.{}.{}", escape_meta(key), escape_meta(value)),
             NodeKind::Permission => permission.clone(),
         };
         let lkey = key.to_ascii_lowercase();
@@ -196,6 +201,30 @@ impl PermNode {
     pub fn group_target(&self) -> Option<&str> {
         match &self.kind {
             NodeKind::Group(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The `(priority, text)` pair when this node is a `prefix.<priority>.<text>` node.
+    pub fn prefix_entry(&self) -> Option<(i32, &str)> {
+        match &self.kind {
+            NodeKind::Prefix(priority, text) => Some((*priority, text)),
+            _ => None,
+        }
+    }
+
+    /// The `(priority, text)` pair when this node is a `suffix.<priority>.<text>` node.
+    pub fn suffix_entry(&self) -> Option<(i32, &str)> {
+        match &self.kind {
+            NodeKind::Suffix(priority, text) => Some((*priority, text)),
+            _ => None,
+        }
+    }
+
+    /// The `(key, value)` pair when this node is a `meta.<key>.<value>` node.
+    pub fn meta_entry(&self) -> Option<(&str, &str)> {
+        match &self.kind {
+            NodeKind::Meta(key, value) => Some((key, value)),
             _ => None,
         }
     }
@@ -625,8 +654,27 @@ fn unescape_meta(raw: &str) -> String {
     out
 }
 
-/// Escape `.`, `/`, and `$` for canonical prefix/suffix node keys.
-fn escape_meta(text: &str) -> String {
+/// Effective own prefix and suffix of one group (without inheritance) in `ctx` at `now`.
+pub fn resolve_group_own_affixes(rows: &[PermNode], ctx: &Context, now: i64) -> (Option<String>, Option<String>) {
+    let ordered = holder_nodes(rows.iter(), ctx, now);
+    let mut seen_keys: HashSet<&str> = HashSet::new();
+    let mut best_prefix = MetaPick::default();
+    let mut best_suffix = MetaPick::default();
+    for node in ordered {
+        let (pick, priority, text) = match &node.kind {
+            NodeKind::Prefix(priority, text) => (&mut best_prefix, *priority, text),
+            NodeKind::Suffix(priority, text) => (&mut best_suffix, *priority, text),
+            _ => continue,
+        };
+        if seen_keys.insert(node.key.as_str()) && node.value {
+            pick.offer(priority, text);
+        }
+    }
+    (best_prefix.into_text(), best_suffix.into_text())
+}
+
+/// Escape `.`, `/`, and `$` for canonical prefix/suffix/meta node keys.
+pub(crate) fn escape_meta(text: &str) -> String {
     if !text.contains(['.', '/', '$']) {
         return text.to_string();
     }
@@ -650,6 +698,40 @@ fn parse_meta(permission: &str, marker: &str) -> Option<(i32, String)> {
     let priority: i32 = rest[..dot].parse().ok()?;
     let text = unescape_meta(&rest[dot + 1..]);
     if text.is_empty() { None } else { Some((priority, text)) }
+}
+
+/// `meta.<key>.<value>`: case-insensitive marker; splits at the first unescaped `.`, lowercases
+/// the unescaped key, and unescapes `\.`, `\/`, `\$` in both key and value.
+fn parse_meta_kv(permission: &str) -> Option<(String, String)> {
+    const MARKER: &str = "meta.";
+    if !permission.to_ascii_lowercase().starts_with(MARKER) {
+        return None;
+    }
+    let rest = &permission[MARKER.len()..];
+    let mut escaped = false;
+    let mut dot = None;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '.' {
+            dot = Some(idx);
+            break;
+        }
+    }
+    let dot = dot?;
+    let key = unescape_meta(&rest[..dot]).to_ascii_lowercase();
+    let value = unescape_meta(&rest[dot + 1..]);
+    if key.is_empty() || value.is_empty() {
+        None
+    } else {
+        Some((key, value))
+    }
 }
 
 /// Highest-priority selector: strictly greater priority replaces current, preserving first on ties.
@@ -1380,5 +1462,24 @@ mod tests {
         assert_eq!(lookup("app.build"), Some(false), "more specific server context must override global");
         assert_eq!(lookup("app.expired"), None, "expired row must be excluded");
         assert_eq!(lookup("app.temp"), Some(true), "live temp row must apply");
+    }
+
+    #[test]
+    fn meta_kv_and_group_own_affixes_parse_and_resolve() {
+        let m = n(r"meta.Team\.Color.#FF5500 🔥", true);
+        assert_eq!(m.meta_entry(), Some(("team.color", "#FF5500 🔥")));
+        assert_eq!(m.key(), r"meta.team\.color.#FF5500 🔥");
+        assert_eq!(n("meta.single", true).meta_entry(), None);
+
+        let rows = vec![
+            n("prefix.10.&7low ", true),
+            n("prefix.100.&cVIP ", true),
+            n_at("prefix.200.&bNether ", true, "global", "world_nether", 0, "{}"),
+            n("suffix.5. ⭐", true),
+            n_at("suffix.50. expired", true, "global", "global", 5, "{}"),
+        ];
+        let (p, s) = resolve_group_own_affixes(&rows, &Context::from("global"), 10);
+        assert_eq!(p.as_deref(), Some("&cVIP "));
+        assert_eq!(s.as_deref(), Some(" ⭐"));
     }
 }
