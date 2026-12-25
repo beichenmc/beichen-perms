@@ -1,0 +1,1020 @@
+/// Pure-Blood RBAC permissions engine persisted inside `HotPluginContext.kv`
+/// and `HotPluginContext.lists` so all groups, users, inheritance edges, meta,
+/// and expiring permission nodes survive live `.so` `/xreload` swaps verbatim.
+///
+/// Storage layout (all persisted strings copied via `xb_api.own_str`):
+///   flags["seeded"]             = true after initial default group seeding
+///   lists["groups"]             = lowercase group names
+///   lists["users"]              = lowercase user keys
+///   kv["g:<g>:weight"]          = decimal i64 string
+///   kv["g:<g>:prefix"]          = raw prefix string
+///   kv["g:<g>:suffix"]          = raw suffix string
+///   lists["g:<g>:parents"]      = parent group names (lowercase)
+///   lists["g:<g>:nodes"]        = encoded `PermNode` entries
+///   kv["u:<u>:primary"]         = explicit primary group (empty => by weight)
+///   kv["u:<u>:prefix"]          = personal prefix override
+///   kv["u:<u>:suffix"]          = personal suffix override
+///   lists["u:<u>:parents"]      = attached group names (lowercase)
+///   lists["u:<u>:nodes"]        = encoded `PermNode` entries
+///   kv["u_uuid:<uuid>"]         = canonical lowercase username alias
+///   kv["u_name:<u>"]            = display casing of username
+///
+/// Node encoding: `<0|1>|<expiry_tick>|<context>|<node>`
+namespace xb_perms
+
+pub const DEFAULT_GROUP: str = "default"
+pub const VIP_GROUP: str = "vip"
+pub const MOD_GROUP: str = "mod"
+pub const ADMIN_GROUP: str = "admin"
+pub const ADMIN_PREFIX: str = "&c[Admin] "
+pub const VIP_PREFIX: str = "&a[VIP] "
+pub const MOD_PREFIX: str = "&9[Mod] "
+pub const MAX_META_FANOUT: u64 = 256u64
+
+@derive(Show)
+pub struct PermNode {
+    pub node: str,
+    pub value: bool,
+    pub context: str,
+    pub expiry_tick: u64,
+}
+
+@derive(Show)
+pub struct GroupData {
+    pub name: str,
+    pub weight: i32,
+    pub parents: Vec<str>,
+    pub prefix: str,
+    pub suffix: str,
+    pub nodes: Vec<PermNode>,
+}
+
+@derive(Show)
+pub struct UserData {
+    pub key: str,
+    pub primary_group: str,
+    pub parents: Vec<str>,
+    pub prefix: str,
+    pub suffix: str,
+    pub nodes: Vec<PermNode>,
+}
+
+@derive(Show)
+pub struct ResolvedMeta {
+    pub prefix: str,
+    pub suffix: str,
+    pub primary_group: str,
+    pub weight: i32,
+}
+
+@derive(Show)
+pub struct PermQuery {
+    pub user_name: str,
+    pub user_uuid: str,
+    pub node: str,
+    pub context: str,
+    pub now_tick: u64,
+}
+
+priv struct RankedGroup {
+    pub name: str,
+    pub weight: i32,
+    pub order: u64,
+}
+
+/// ASCII lowercase copy owned on the host heap.
+pub fn norm_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let ch = trimmed.byte(i)
+        let out = if ch >= 65u8 && ch <= 90u8 {
+            ch + 32u8
+        } else {
+            ch
+        }
+        b.push_byte(out)
+    }
+    b.into_str_lossy()
+}
+
+/// Normalizes a permission node or context string, stripping delimiter `|`.
+pub fn norm_field(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch != 124u8 {
+            let out = if ch >= 65u8 && ch <= 90u8 {
+                ch + 32u8
+            } else {
+                ch
+            }
+            b.push_byte(out)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn key_g_weight(g: str) -> str { xb_api.own_str("g:$g:weight") }
+priv fn key_g_prefix(g: str) -> str { xb_api.own_str("g:$g:prefix") }
+priv fn key_g_suffix(g: str) -> str { xb_api.own_str("g:$g:suffix") }
+priv fn key_g_parents(g: str) -> str { xb_api.own_str("g:$g:parents") }
+priv fn key_g_nodes(g: str) -> str { xb_api.own_str("g:$g:nodes") }
+
+priv fn key_u_primary(u: str) -> str { xb_api.own_str("u:$u:primary") }
+priv fn key_u_prefix(u: str) -> str { xb_api.own_str("u:$u:prefix") }
+priv fn key_u_suffix(u: str) -> str { xb_api.own_str("u:$u:suffix") }
+priv fn key_u_parents(u: str) -> str { xb_api.own_str("u:$u:parents") }
+priv fn key_u_nodes(u: str) -> str { xb_api.own_str("u:$u:nodes") }
+
+priv fn key_u_uuid(uuid: str) -> str { xb_api.own_str("u_uuid:$uuid") }
+priv fn key_u_name(u: str) -> str { xb_api.own_str("u_name:$u") }
+
+priv fn encode_node(n: PermNode) -> str {
+    let flag = if n.value { "1" } else { "0" }
+    let ctx_s = norm_field(n.context)
+    let node_s = norm_field(n.node)
+    xb_api.own_str("$flag|${n.expiry_tick}|$ctx_s|$node_s")
+}
+
+priv fn decode_node(raw: str) -> Option<PermNode> {
+    let p1 = raw.find("|") catch { NotFound { .. } => { return .None } }
+    let p2 = raw.find_from("|", p1 + 1u64) catch { NotFound { .. } => { return .None } }
+    let p3 = raw.find_from("|", p2 + 1u64) catch { NotFound { .. } => { return .None } }
+    let val_s = raw[0u64..p1]
+    let exp_s = raw[(p1 + 1u64)..p2]
+    let ctx_s = raw[(p2 + 1u64)..p3]
+    let node_s = raw[(p3 + 1u64)..raw.len()]
+    if node_s.is_empty() {
+        return .None
+    }
+    let val = val_s == "1" || val_s == "true"
+    let expiry = std.num.parse_u64(exp_s) catch {
+        Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    .Some(PermNode {
+        node: xb_api.own_str(node_s),
+        value: val,
+        context: xb_api.own_str(ctx_s),
+        expiry_tick: expiry,
+    })
+}
+
+priv fn vec_contains_str(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn list_push_unique(mut ctx: xb_api.HotPluginContext, list_key: str, item: str) {
+    let clean = xb_api.own_str(item)
+    match ctx.lists.lookup(list_key) {
+        .Some(existing) => {
+            if !vec_contains_str(existing.view_of(), clean) {
+                existing.push(clean)
+                ctx.lists.insert(xb_api.own_str(list_key), move existing)
+            } else {
+                ctx.lists.insert(xb_api.own_str(list_key), move existing)
+            }
+        },
+        .None => {
+            let v: Vec<str> = [clean]
+            ctx.lists.insert(xb_api.own_str(list_key), move v)
+        },
+    }
+}
+
+priv fn list_remove_str(mut ctx: xb_api.HotPluginContext, list_key: str, needle: str) -> bool {
+    let existing = ctx.lists.lookup(list_key) ?? { return false }
+    let out: Vec<str> = []
+    let removed = false
+    for i in 0u64..existing.len() {
+        if existing[i] == needle {
+            removed = true
+        } else {
+            out.push(xb_api.own_str(existing[i]))
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(list_key), move out)
+    removed
+}
+
+priv fn load_str_list(ctx: xb_api.HotPluginContext, list_key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if ctx.lists.get_view(list_key) is .Some(items) {
+        for i in 0u64..items.len() {
+            out.push(xb_api.own_str(items[i]))
+        }
+    }
+    out
+}
+
+priv fn load_nodes(ctx: xb_api.HotPluginContext, list_key: str) -> Vec<PermNode> {
+    let out: Vec<PermNode> = []
+    if ctx.lists.get_view(list_key) is .Some(items) {
+        for i in 0u64..items.len() {
+            if decode_node(items[i]) is .Some(n) {
+                out.push(move n)
+            }
+        }
+    }
+    out
+}
+
+priv fn save_nodes(mut ctx: xb_api.HotPluginContext, list_key: str, nodes: [PermNode]) {
+    let encoded: Vec<str> = Vec.with_capacity(nodes.len())
+    for i in 0u64..nodes.len() {
+        encoded.push(encode_node(nodes[i]))
+    }
+    ctx.lists.insert(xb_api.own_str(list_key), move encoded)
+}
+
+priv fn upsert_node(
+    mut ctx: xb_api.HotPluginContext,
+    list_key: str,
+    node: str,
+    value: bool,
+    context: str,
+    expiry_tick: u64,
+) {
+    let n_clean = norm_field(node)
+    if n_clean.is_empty() {
+        return
+    }
+    let c_clean = norm_field(context)
+    let nodes = load_nodes(ctx, list_key)
+    let out: Vec<PermNode> = Vec.with_capacity(nodes.len() + 1u64)
+    for i in 0u64..nodes.len() {
+        let cur = nodes[i]
+        if !(cur.node == n_clean && cur.context == c_clean) {
+            out.push(PermNode {
+                node: xb_api.own_str(cur.node),
+                value: cur.value,
+                context: xb_api.own_str(cur.context),
+                expiry_tick: cur.expiry_tick,
+            })
+        }
+    }
+    out.push(PermNode {
+        node: n_clean,
+        value,
+        context: c_clean,
+        expiry_tick,
+    })
+    save_nodes(mut ctx, list_key, out.view_of())
+}
+
+priv fn remove_node(
+    mut ctx: xb_api.HotPluginContext,
+    list_key: str,
+    node: str,
+    context: str,
+) -> bool {
+    let n_clean = norm_field(node)
+    let c_clean = norm_field(context)
+    let nodes = load_nodes(ctx, list_key)
+    let out: Vec<PermNode> = Vec.with_capacity(nodes.len())
+    let removed = false
+    for i in 0u64..nodes.len() {
+        let cur = nodes[i]
+        let ctx_match = if c_clean.is_empty() {
+            true
+        } else {
+            cur.context == c_clean
+        }
+        if cur.node == n_clean && ctx_match {
+            removed = true
+        } else {
+            out.push(PermNode {
+                node: xb_api.own_str(cur.node),
+                value: cur.value,
+                context: xb_api.own_str(cur.context),
+                expiry_tick: cur.expiry_tick,
+            })
+        }
+    }
+    if removed {
+        save_nodes(mut ctx, list_key, out.view_of())
+    }
+    removed
+}
+
+pub fn group_exists(ctx: xb_api.HotPluginContext, group: str) -> bool {
+    let g = norm_key(group)
+    if g.is_empty() { return false }
+    if ctx.lists.get_view("groups") is .Some(gs) {
+        return vec_contains_str(gs.view_of(), g)
+    }
+    false
+}
+
+pub fn get_group_weight(ctx: xb_api.HotPluginContext, group: str) -> i32 {
+    let g = norm_key(group)
+    if g.is_empty() { return 0i32 }
+    match ctx.kv.get_view(key_g_weight(g)) {
+        .Some(raw) => {
+            let v = std.num.parse_i64(raw) catch {
+                Malformed { .. } => 0i64,
+                std.Overflow { .. } => 0i64,
+            }
+            v.to_i32()
+        },
+        .None => 0i32,
+    }
+}
+
+pub fn get_group(ctx: xb_api.HotPluginContext, group: str) -> Option<GroupData> {
+    let g = norm_key(group)
+    if !group_exists(ctx, g) {
+        return .None
+    }
+    let weight = get_group_weight(ctx, g)
+    let prefix = xb_api.own_str(ctx.kv.lookup(key_g_prefix(g)) ?? "")
+    let suffix = xb_api.own_str(ctx.kv.lookup(key_g_suffix(g)) ?? "")
+    let parents = load_str_list(ctx, key_g_parents(g))
+    let nodes = load_nodes(ctx, key_g_nodes(g))
+    .Some(GroupData {
+        name: g,
+        weight,
+        parents,
+        prefix,
+        suffix,
+        nodes,
+    })
+}
+
+pub fn list_groups(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    load_str_list(ctx, "groups")
+}
+
+pub fn list_users(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    load_str_list(ctx, "users")
+}
+
+pub fn create_group(mut ctx: xb_api.HotPluginContext, group: str, weight: i32) -> bool {
+    let g = norm_key(group)
+    if g.is_empty() { return false }
+    let already = group_exists(ctx, g)
+    list_push_unique(mut ctx, "groups", g)
+    if !already {
+        ctx.kv.insert(key_g_weight(g), xb_api.own_str("${weight}"))
+        ctx.kv.insert(key_g_prefix(g), xb_api.own_str(""))
+        ctx.kv.insert(key_g_suffix(g), xb_api.own_str(""))
+        let empty_p: Vec<str> = []
+        let empty_n: Vec<PermNode> = []
+        ctx.lists.insert(key_g_parents(g), move empty_p)
+        save_nodes(mut ctx, key_g_nodes(g), empty_n.view_of())
+    }
+    !already
+}
+
+pub fn set_group_weight(mut ctx: xb_api.HotPluginContext, group: str, weight: i32) {
+    let g = norm_key(group)
+    if g.is_empty() { return }
+    let _ = create_group(mut ctx, g, weight)
+    ctx.kv.insert(key_g_weight(g), xb_api.own_str("${weight}"))
+}
+
+pub fn set_group_prefix(mut ctx: xb_api.HotPluginContext, group: str, prefix: str) {
+    let g = norm_key(group)
+    if g.is_empty() { return }
+    let _ = create_group(mut ctx, g, 0i32)
+    ctx.kv.insert(key_g_prefix(g), xb_api.own_str(prefix))
+}
+
+pub fn set_group_suffix(mut ctx: xb_api.HotPluginContext, group: str, suffix: str) {
+    let g = norm_key(group)
+    if g.is_empty() { return }
+    let _ = create_group(mut ctx, g, 0i32)
+    ctx.kv.insert(key_g_suffix(g), xb_api.own_str(suffix))
+}
+
+pub fn add_group_parent(mut ctx: xb_api.HotPluginContext, group: str, parent: str) -> bool {
+    let g = norm_key(group)
+    let p = norm_key(parent)
+    if g.is_empty() || p.is_empty() || g == p { return false }
+    let _ = create_group(mut ctx, g, 0i32)
+    let _ = create_group(mut ctx, p, 0i32)
+    list_push_unique(mut ctx, key_g_parents(g), p)
+    true
+}
+
+pub fn remove_group_parent(mut ctx: xb_api.HotPluginContext, group: str, parent: str) -> bool {
+    let g = norm_key(group)
+    let p = norm_key(parent)
+    if g.is_empty() || p.is_empty() { return false }
+    list_remove_str(mut ctx, key_g_parents(g), p)
+}
+
+pub fn set_group_perm(
+    mut ctx: xb_api.HotPluginContext,
+    group: str,
+    node: str,
+    value: bool,
+    context: str,
+    expiry_tick: u64,
+) {
+    let g = norm_key(group)
+    if g.is_empty() { return }
+    let _ = create_group(mut ctx, g, 0i32)
+    upsert_node(mut ctx, key_g_nodes(g), node, value, context, expiry_tick)
+}
+
+pub fn unset_group_perm(
+    mut ctx: xb_api.HotPluginContext,
+    group: str,
+    node: str,
+    context: str,
+) -> bool {
+    let g = norm_key(group)
+    if g.is_empty() { return false }
+    remove_node(mut ctx, key_g_nodes(g), node, context)
+}
+
+pub fn record_player_identity(mut ctx: xb_api.HotPluginContext, name: str, uuid: str) {
+    let u = norm_key(name)
+    if !u.is_empty() {
+        ctx.kv.insert(key_u_name(u), xb_api.own_str(name))
+        let id = norm_key(uuid)
+        if !id.is_empty() && id != u {
+            ctx.kv.insert(key_u_uuid(id), u)
+        }
+    }
+}
+
+pub fn display_name_for(ctx: xb_api.HotPluginContext, user_key: str) -> str {
+    let u = norm_key(user_key)
+    if ctx.kv.get_view(key_u_name(u)) is .Some(display) {
+        return xb_api.own_str(display)
+    }
+    u
+}
+
+pub fn get_user(ctx: xb_api.HotPluginContext, user_key: str) -> UserData {
+    let u = norm_key(user_key)
+    let primary_group = xb_api.own_str(ctx.kv.lookup(key_u_primary(u)) ?? "")
+    let prefix = xb_api.own_str(ctx.kv.lookup(key_u_prefix(u)) ?? "")
+    let suffix = xb_api.own_str(ctx.kv.lookup(key_u_suffix(u)) ?? "")
+    let parents = load_str_list(ctx, key_u_parents(u))
+    let nodes = load_nodes(ctx, key_u_nodes(u))
+    UserData {
+        key: u,
+        primary_group,
+        parents,
+        prefix,
+        suffix,
+        nodes,
+    }
+}
+
+pub fn set_user_parent(mut ctx: xb_api.HotPluginContext, user_key: str, group: str) {
+    let u = norm_key(user_key)
+    let g = norm_key(group)
+    if u.is_empty() || g.is_empty() { return }
+    let _ = create_group(mut ctx, g, 0i32)
+    list_push_unique(mut ctx, "users", u)
+    let parents: Vec<str> = [xb_api.own_str(g)]
+    ctx.lists.insert(key_u_parents(u), move parents)
+    ctx.kv.insert(key_u_primary(u), g)
+}
+
+pub fn add_user_parent(mut ctx: xb_api.HotPluginContext, user_key: str, group: str) {
+    let u = norm_key(user_key)
+    let g = norm_key(group)
+    if u.is_empty() || g.is_empty() { return }
+    let _ = create_group(mut ctx, g, 0i32)
+    list_push_unique(mut ctx, "users", u)
+    list_push_unique(mut ctx, key_u_parents(u), g)
+}
+
+pub fn remove_user_parent(mut ctx: xb_api.HotPluginContext, user_key: str, group: str) -> bool {
+    let u = norm_key(user_key)
+    let g = norm_key(group)
+    if u.is_empty() || g.is_empty() { return false }
+    let removed = list_remove_str(mut ctx, key_u_parents(u), g)
+    let cur_primary = ctx.kv.lookup(key_u_primary(u)) ?? ""
+    if cur_primary == g {
+        ctx.kv.insert(key_u_primary(u), xb_api.own_str(""))
+    }
+    removed
+}
+
+pub fn set_user_prefix(mut ctx: xb_api.HotPluginContext, user_key: str, prefix: str) {
+    let u = norm_key(user_key)
+    if u.is_empty() { return }
+    list_push_unique(mut ctx, "users", u)
+    ctx.kv.insert(key_u_prefix(u), xb_api.own_str(prefix))
+}
+
+pub fn set_user_suffix(mut ctx: xb_api.HotPluginContext, user_key: str, suffix: str) {
+    let u = norm_key(user_key)
+    if u.is_empty() { return }
+    list_push_unique(mut ctx, "users", u)
+    ctx.kv.insert(key_u_suffix(u), xb_api.own_str(suffix))
+}
+
+pub fn set_user_perm(
+    mut ctx: xb_api.HotPluginContext,
+    user_key: str,
+    node: str,
+    value: bool,
+    context: str,
+    expiry_tick: u64,
+) {
+    let u = norm_key(user_key)
+    if u.is_empty() { return }
+    list_push_unique(mut ctx, "users", u)
+    upsert_node(mut ctx, key_u_nodes(u), node, value, context, expiry_tick)
+}
+
+pub fn unset_user_perm(
+    mut ctx: xb_api.HotPluginContext,
+    user_key: str,
+    node: str,
+    context: str,
+) -> bool {
+    let u = norm_key(user_key)
+    if u.is_empty() { return false }
+    remove_node(mut ctx, key_u_nodes(u), node, context)
+}
+
+/// Seeds the clean default RBAC hierarchy once on initial load.
+pub fn ensure_seeded(mut ctx: xb_api.HotPluginContext) {
+    if ctx.flags.lookup("seeded") is .Some(done) && done {
+        return
+    }
+    let _ = create_group(mut ctx, DEFAULT_GROUP, 0i32)
+    let _ = create_group(mut ctx, VIP_GROUP, 10i32)
+    set_group_prefix(mut ctx, VIP_GROUP, VIP_PREFIX)
+    let _ = add_group_parent(mut ctx, VIP_GROUP, DEFAULT_GROUP)
+
+    let _ = create_group(mut ctx, MOD_GROUP, 50i32)
+    set_group_prefix(mut ctx, MOD_GROUP, MOD_PREFIX)
+    let _ = add_group_parent(mut ctx, MOD_GROUP, VIP_GROUP)
+
+    let _ = create_group(mut ctx, ADMIN_GROUP, 100i32)
+    set_group_prefix(mut ctx, ADMIN_GROUP, ADMIN_PREFIX)
+    let _ = add_group_parent(mut ctx, ADMIN_GROUP, MOD_GROUP)
+    set_group_perm(mut ctx, ADMIN_GROUP, "*", true, "", 0u64)
+
+    ctx.flags.insert(xb_api.own_str("seeded"), true)
+}
+
+/// Returns true if a node's expiry tick has not yet been reached.
+pub fn is_node_active(n: PermNode, now_tick: u64) -> bool {
+    n.expiry_tick == 0u64 || now_tick == 0u64 || now_tick < n.expiry_tick
+}
+
+/// Returns true if `node_ctx` applies when querying `query_ctx`.
+/// Empty or `"global"` node contexts apply in every context.
+pub fn context_matches(node_ctx: str, query_ctx: str) -> bool {
+    let nc = norm_field(node_ctx)
+    if nc.is_empty() || nc == "global" {
+        return true
+    }
+    let qc = norm_field(query_ctx)
+    nc == qc
+}
+
+/// Evaluates a single subject's node slice for `pattern` under `qctx` and `now_tick`.
+/// Prefers exact context matches over global-context matches, and explicit denial on ties.
+priv fn eval_pattern_in_nodes(
+    nodes: [PermNode],
+    pattern: str,
+    qctx: str,
+    now_tick: u64,
+) -> i8 {
+    let exact_ctx_found = false
+    let exact_ctx_val = false
+    let global_found = false
+    let global_val = false
+    let has_specific_qctx = !qctx.is_empty() && qctx != "global"
+
+    for i in 0u64..nodes.len() {
+        let n = nodes[i]
+        if n.node == pattern && is_node_active(n, now_tick) && context_matches(n.context, qctx) {
+            if has_specific_qctx && n.context == qctx {
+                if !exact_ctx_found {
+                    exact_ctx_found = true
+                    exact_ctx_val = n.value
+                } else if !n.value {
+                    exact_ctx_val = false
+                }
+            } else {
+                if !global_found {
+                    global_found = true
+                    global_val = n.value
+                } else if !n.value {
+                    global_val = false
+                }
+            }
+        }
+    }
+
+    if exact_ctx_found {
+        return if exact_ctx_val { xb_api.PERM_ALLOW } else { xb_api.PERM_DENY }
+    }
+    if global_found {
+        return if global_val { xb_api.PERM_ALLOW } else { xb_api.PERM_DENY }
+    }
+    xb_api.PERM_UNSET
+}
+
+/// Matches `target` against `nodes` in exact -> longest `a.b.*` -> global `*` order.
+priv fn match_nodes_hierarchical(
+    nodes: [PermNode],
+    target: str,
+    qctx: str,
+    now_tick: u64,
+) -> i8 {
+    // 1. Exact match
+    let r_exact = eval_pattern_in_nodes(nodes, target, qctx, now_tick)
+    if r_exact != xb_api.PERM_UNSET {
+        return r_exact
+    }
+
+    // 2. Wildcard prefixes from longest (`a.b.c.*`) down to shortest (`a.*`)
+    let len = target.len()
+    let pos = len
+    while pos > 0u64 {
+        let idx = pos - 1u64
+        if target.byte(idx) == 46u8 {
+            let prefix = target[0u64..idx]
+            if !prefix.is_empty() {
+                let pat = "$prefix.*"
+                let r_wc = eval_pattern_in_nodes(nodes, pat, qctx, now_tick)
+                if r_wc != xb_api.PERM_UNSET {
+                    return r_wc
+                }
+            }
+        }
+        pos = idx
+    }
+
+    // 3. Global wildcard `*`
+    eval_pattern_in_nodes(nodes, "*", qctx, now_tick)
+}
+
+/// Cycle-safe BFS collector returning unique groups reachable from `seeds`,
+/// sorted by highest `weight` first (preserving BFS discovery order on ties).
+priv fn collect_groups_by_weight(
+    ctx: xb_api.HotPluginContext,
+    seeds: [str],
+) -> Vec<RankedGroup> {
+    let visited: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    let collected: Vec<RankedGroup> = []
+    let order: u64 = 0u64
+
+    for i in 0u64..seeds.len() {
+        let g = norm_key(seeds[i])
+        if !g.is_empty() && !visited.contains(g) {
+            let _ = visited.insert(xb_api.own_str(g))
+            queue.push(g)
+        }
+    }
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = xb_api.own_str(queue[head])
+        head += 1u64
+        if group_exists(ctx, cur) {
+            collected.push(RankedGroup {
+                name: xb_api.own_str(cur),
+                weight: get_group_weight(ctx, cur),
+                order,
+            })
+            order += 1u64
+            let parents = load_str_list(ctx, key_g_parents(cur))
+            for p_i in 0u64..parents.len() {
+                let p = norm_key(parents[p_i])
+                if !p.is_empty() && !visited.contains(p) {
+                    let _ = visited.insert(xb_api.own_str(p))
+                    queue.push(p)
+                }
+            }
+        }
+    }
+
+    collected.sort_by { a, b =>
+        if a.weight > b.weight {
+            .Less
+        } else if a.weight < b.weight {
+            .Greater
+        } else if a.order < b.order {
+            .Less
+        } else if a.order > b.order {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    collected
+}
+
+/// Collects all direct user keys to consult (normalized username, optional UUID,
+/// and any canonical alias registered via `record_player_identity`).
+priv fn user_lookup_keys(
+    ctx: xb_api.HotPluginContext,
+    user_name: str,
+    user_uuid: str,
+) -> Vec<str> {
+    let keys: Vec<str> = []
+    let u = norm_key(user_name)
+    if !u.is_empty() {
+        keys.push(u)
+    }
+    let id = norm_key(user_uuid)
+    if !id.is_empty() {
+        if !vec_contains_str(keys.view_of(), id) {
+            keys.push(xb_api.own_str(id))
+        }
+        if ctx.kv.get_view(key_u_uuid(id)) is .Some(alias) {
+            let a = norm_key(alias)
+            if !a.is_empty() && !vec_contains_str(keys.view_of(), a) {
+                keys.push(a)
+            }
+        }
+    }
+    keys
+}
+
+priv fn user_seed_groups(ctx: xb_api.HotPluginContext, keys: [str]) -> Vec<str> {
+    let seeds: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let parents = load_str_list(ctx, key_u_parents(k))
+        for j in 0u64..parents.len() {
+            if !vec_contains_str(seeds.view_of(), parents[j]) {
+                seeds.push(xb_api.own_str(parents[j]))
+            }
+        }
+        if ctx.kv.get_view(key_u_primary(k)) is .Some(prim) {
+            let p = norm_key(prim)
+            if !p.is_empty() && !vec_contains_str(seeds.view_of(), p) {
+                seeds.push(p)
+            }
+        }
+    }
+    seeds
+}
+
+/// Returns true if `user_name` (or `user_uuid`) inherits from `target_group`
+/// directly, transitively, or via the `"default"` fallback.
+pub fn user_inherits_group(
+    ctx: xb_api.HotPluginContext,
+    user_name: str,
+    user_uuid: str,
+    target_group: str,
+) -> bool {
+    let tg = norm_key(target_group)
+    if tg.is_empty() { return false }
+    if tg == DEFAULT_GROUP {
+        return true
+    }
+    let keys = user_lookup_keys(ctx, user_name, user_uuid)
+    let seeds = user_seed_groups(ctx, keys.view_of())
+    let chain = collect_groups_by_weight(ctx, seeds.view_of())
+    for i in 0u64..chain.len() {
+        if chain[i].name == tg {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves a permission check following exact precedence:
+///   1. Direct user nodes (exact -> `a.b.*` -> `*`, expiry + context aware)
+///   2. Inherited groups (cycle-safe BFS ordered by highest `weight` first)
+///   3. `"default"` group fallback (and its parents, cycle-safe)
+/// Returns `PERM_ALLOW` (1), `PERM_DENY` (0), or `PERM_UNSET` (-1).
+pub fn resolve_permission(
+    ctx: xb_api.HotPluginContext,
+    query: PermQuery,
+) -> i8 {
+    let target = norm_field(query.node)
+    if target.is_empty() {
+        return xb_api.PERM_UNSET
+    }
+    let qctx = norm_field(query.context)
+    let keys = user_lookup_keys(ctx, query.user_name, query.user_uuid)
+
+    // 1. Direct user permission nodes
+    for i in 0u64..keys.len() {
+        let u_nodes = load_nodes(ctx, key_u_nodes(keys[i]))
+        if !u_nodes.is_empty() {
+            let r = match_nodes_hierarchical(u_nodes.view_of(), target, qctx, query.now_tick)
+            if r != xb_api.PERM_UNSET {
+                return r
+            }
+        }
+    }
+
+    // 2. Cycle-safe inherited groups ordered by highest weight first
+    let seeds = user_seed_groups(ctx, keys.view_of())
+    let chain = collect_groups_by_weight(ctx, seeds.view_of())
+    let seen_default = false
+    for i in 0u64..chain.len() {
+        let g = chain[i].name
+        if g == DEFAULT_GROUP {
+            seen_default = true
+        }
+        let g_nodes = load_nodes(ctx, key_g_nodes(g))
+        if !g_nodes.is_empty() {
+            let r = match_nodes_hierarchical(g_nodes.view_of(), target, qctx, query.now_tick)
+            if r != xb_api.PERM_UNSET {
+                return r
+            }
+        }
+    }
+
+    // 3. Default group fallback (cycle-safe traversal if not already checked)
+    if !seen_default && group_exists(ctx, DEFAULT_GROUP) {
+        let def_chain = collect_groups_by_weight(ctx, [DEFAULT_GROUP])
+        for i in 0u64..def_chain.len() {
+            let g_nodes = load_nodes(ctx, key_g_nodes(def_chain[i].name))
+            if !g_nodes.is_empty() {
+                let r = match_nodes_hierarchical(g_nodes.view_of(), target, qctx, query.now_tick)
+                if r != xb_api.PERM_UNSET {
+                    return r
+                }
+            }
+        }
+    }
+
+    xb_api.PERM_UNSET
+}
+
+/// Resolves effective prefix, suffix, primary group (explicit or highest weight),
+/// and highest group weight for a user.
+pub fn resolve_meta(
+    ctx: xb_api.HotPluginContext,
+    user_name: str,
+    user_uuid: str,
+) -> ResolvedMeta {
+    let keys = user_lookup_keys(ctx, user_name, user_uuid)
+    let seeds = user_seed_groups(ctx, keys.view_of())
+    let chain = collect_groups_by_weight(ctx, seeds.view_of())
+
+    let prefix = xb_api.own_str("")
+    let suffix = xb_api.own_str("")
+    let explicit_primary = xb_api.own_str("")
+
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if prefix.is_empty() {
+            if ctx.kv.get_view(key_u_prefix(k)) is .Some(p) && !p.is_empty() {
+                prefix = xb_api.own_str(p)
+            }
+        }
+        if suffix.is_empty() {
+            if ctx.kv.get_view(key_u_suffix(k)) is .Some(s) && !s.is_empty() {
+                suffix = xb_api.own_str(s)
+            }
+        }
+        if explicit_primary.is_empty() {
+            if ctx.kv.get_view(key_u_primary(k)) is .Some(pg) && !pg.is_empty() {
+                explicit_primary = norm_key(pg)
+            }
+        }
+    }
+
+    let highest_group = if !chain.is_empty() {
+        xb_api.own_str(chain[0].name)
+    } else if group_exists(ctx, DEFAULT_GROUP) {
+        xb_api.own_str(DEFAULT_GROUP)
+    } else {
+        xb_api.own_str("")
+    }
+    let highest_weight = if !chain.is_empty() {
+        chain[0].weight
+    } else if group_exists(ctx, DEFAULT_GROUP) {
+        get_group_weight(ctx, DEFAULT_GROUP)
+    } else {
+        0i32
+    }
+
+    for i in 0u64..chain.len() {
+        let g = chain[i].name
+        if prefix.is_empty() {
+            if ctx.kv.get_view(key_g_prefix(g)) is .Some(gp) && !gp.is_empty() {
+                prefix = xb_api.own_str(gp)
+            }
+        }
+        if suffix.is_empty() {
+            if ctx.kv.get_view(key_g_suffix(g)) is .Some(gs) && !gs.is_empty() {
+                suffix = xb_api.own_str(gs)
+            }
+        }
+    }
+
+    // Fall back to `default` group prefix/suffix if still empty.
+    if (prefix.is_empty() || suffix.is_empty()) && group_exists(ctx, DEFAULT_GROUP) {
+        if prefix.is_empty() {
+            if ctx.kv.get_view(key_g_prefix(DEFAULT_GROUP)) is .Some(dp) && !dp.is_empty() {
+                prefix = xb_api.own_str(dp)
+            }
+        }
+        if suffix.is_empty() {
+            if ctx.kv.get_view(key_g_suffix(DEFAULT_GROUP)) is .Some(ds) && !ds.is_empty() {
+                suffix = xb_api.own_str(ds)
+            }
+        }
+    }
+
+    let primary = if !explicit_primary.is_empty() {
+        explicit_primary
+    } else {
+        highest_group
+    }
+
+    ResolvedMeta {
+        prefix,
+        suffix,
+        primary_group: primary,
+        weight: highest_weight,
+    }
+}
+
+/// Returns a concise human-readable summary of a user's RBAC state.
+pub fn format_user_info(ctx: xb_api.HotPluginContext, user_name: str, now_tick: u64) -> str {
+    let u = norm_key(user_name)
+    let display = display_name_for(ctx, u)
+    let ud = get_user(ctx, u)
+    let meta = resolve_meta(ctx, u, "")
+    let parent_s = if ud.parents.is_empty() {
+        "none"
+    } else {
+        std.text.join(ud.parents, ", ")
+    }
+    let active_nodes: Vec<str> = []
+    for i in 0u64..ud.nodes.len() {
+        let n = ud.nodes[i]
+        if is_node_active(n, now_tick) {
+            let sign = if n.value { "+" } else { "-" }
+            let exp_s = if n.expiry_tick > 0u64 {
+                "@{n.expiry_tick}"
+            } else {
+                ""
+            }
+            let ctx_s = if !n.context.is_empty() {
+                "(${n.context})"
+            } else {
+                ""
+            }
+            active_nodes.push(xb_api.own_str("$sign${n.node}$ctx_s$exp_s"))
+        }
+    }
+    let node_s = if active_nodes.is_empty() {
+        "none"
+    } else {
+        std.text.join(active_nodes, ", ")
+    }
+    xb_api.own_str(
+        "User $display | primary=${meta.primary_group} (w=${meta.weight}) | parents=[$parent_s] | prefix='${meta.prefix}' | suffix='${meta.suffix}' | nodes=[$node_s]"
+    )
+}
+
+/// Returns a concise human-readable summary of a group's RBAC state.
+pub fn format_group_info(ctx: xb_api.HotPluginContext, group_name: str, now_tick: u64) -> str {
+    let g = norm_key(group_name)
+    let .Some(gd) = get_group(ctx, g) else {
+        return xb_api.own_str("Group '$g' does not exist.")
+    }
+    let parent_s = if gd.parents.is_empty() {
+        "none"
+    } else {
+        std.text.join(gd.parents, ", ")
+    }
+    let active_nodes: Vec<str> = []
+    for i in 0u64..gd.nodes.len() {
+        let n = gd.nodes[i]
+        if is_node_active(n, now_tick) {
+            let sign = if n.value { "+" } else { "-" }
+            let exp_s = if n.expiry_tick > 0u64 {
+                "@{n.expiry_tick}"
+            } else {
+                ""
+            }
+            let ctx_s = if !n.context.is_empty() {
+                "(${n.context})"
+            } else {
+                ""
+            }
+            active_nodes.push(xb_api.own_str("$sign${n.node}$ctx_s$exp_s"))
+        }
+    }
+    let node_s = if active_nodes.is_empty() {
+        "none"
+    } else {
+        std.text.join(active_nodes, ", ")
+    }
+    xb_api.own_str(
+        "Group ${gd.name} | weight=${gd.weight} | parents=[$parent_s] | prefix='${gd.prefix}' | suffix='${gd.suffix}' | nodes=[$node_s]"
+    )
+}

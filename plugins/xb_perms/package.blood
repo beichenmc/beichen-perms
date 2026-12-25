@@ -1,0 +1,11 @@
+Package {
+    name: "xb_perms"
+    version: "1.0.0-alpha.1"
+    caps: []
+    deps: [
+        Dep { name: "xb_api", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: ["xb_plugin_abi_version", "xb_plugin_on_event"]
+    }
+}
